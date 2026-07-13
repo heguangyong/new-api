@@ -3684,6 +3684,21 @@
     "默认折叠侧边栏": "Réduire la barre latérale par défaut",
     "默认测试模型": "Modèle de test par défaut",
     "默认用户消息": "Bonjour",
-    "默认补全倍率": "Taux de complétion par défaut"
+    "默认补全倍率": "Taux de complétion par défaut",
+    "导入 Codex 凭据": "Importer des identifiants Codex",
+    "JSON 文件": "Fichiers JSON",
+    "凭据 JSON": "JSON des identifiants",
+    "名称前缀": "Préfixe du nom",
+    "已有凭据": "Identifiants existants",
+    "跳过": "Ignorer",
+    "正在导入...": "Importation...",
+    "必须提供凭据 JSON": "Le JSON des identifiants est requis",
+    "凭据 JSON 无效": "JSON des identifiants invalide",
+    "凭据数组只能包含 JSON 对象": "Le tableau d'identifiants doit contenir des objets JSON",
+    "凭据 JSON 必须是对象或数组": "Le JSON des identifiants doit être un objet ou un tableau",
+    "每次最多可导入 1000 个凭据": "Vous pouvez importer au maximum 1 000 identifiants à la fois",
+    "导入凭据失败": "Échec de l'importation des identifiants",
+    "Codex 凭据导入完成：新建 {{created}} 个，更新 {{updated}} 个，跳过 {{skipped}} 个，无效 {{invalid}} 个": "Identifiants Codex importés : {{created}} créés, {{updated}} mis à jour, {{skipped}} ignorés, {{invalid}} invalides",
+    "必填项不能为空": "Les champs obligatoires ne peuvent pas être vides"
   }
 }

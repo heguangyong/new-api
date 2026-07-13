@@ -3830,6 +3830,21 @@
     "默认折叠侧边栏": "Default collapse sidebar",
     "默认测试模型": "Default Test Model",
     "默认用户消息": "Default User Message",
-    "默认补全倍率": "Default completion ratio"
+    "默认补全倍率": "Default completion ratio",
+    "导入 Codex 凭据": "Import Codex Credentials",
+    "JSON 文件": "JSON Files",
+    "凭据 JSON": "Credential JSON",
+    "名称前缀": "Name Prefix",
+    "已有凭据": "Existing Credentials",
+    "跳过": "Skip",
+    "正在导入...": "Importing...",
+    "必须提供凭据 JSON": "Credential JSON is required",
+    "凭据 JSON 无效": "Invalid credential JSON",
+    "凭据数组只能包含 JSON 对象": "Credential array must contain JSON objects",
+    "凭据 JSON 必须是对象或数组": "Credential JSON must be an object or array",
+    "每次最多可导入 1000 个凭据": "A maximum of 1000 credentials can be imported at once",
+    "导入凭据失败": "Failed to import credentials",
+    "Codex 凭据导入完成：新建 {{created}} 个，更新 {{updated}} 个，跳过 {{skipped}} 个，无效 {{invalid}} 个": "Codex credentials imported: {{created}} created, {{updated}} updated, {{skipped}} skipped, {{invalid}} invalid",
+    "必填项不能为空": "Required fields cannot be empty"
   }
 }

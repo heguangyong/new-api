@@ -27,6 +27,7 @@ import {
   Select,
 } from '@douyinfe/semi-ui';
 import CompactModeToggle from '../../common/ui/CompactModeToggle';
+import { FileJson2 } from 'lucide-react';
 
 const ChannelsActions = ({
   enableBatchDelete,
@@ -56,6 +57,7 @@ const ChannelsActions = ({
   activePage,
   pageSize,
   setActivePage,
+  onImportCodexCredentials,
   t,
 }) => {
   return (
@@ -222,6 +224,17 @@ const ChannelsActions = ({
               {t('批量操作')}
             </Button>
           </Dropdown>
+
+          <Button
+            size='small'
+            type='primary'
+            theme='light'
+            icon={<FileJson2 size={15} />}
+            className='w-full md:w-auto'
+            onClick={onImportCodexCredentials}
+          >
+            {t('导入 Codex 凭据')}
+          </Button>
 
           <CompactModeToggle
             compactMode={compactMode}

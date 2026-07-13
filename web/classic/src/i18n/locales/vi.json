@@ -4218,6 +4218,21 @@
     "默认折叠侧边栏": "Mặc định thu gọn thanh bên",
     "默认测试模型": "Mô hình kiểm tra mặc định",
     "默认用户消息": "Xin chào",
-    "默认补全倍率": "Tỷ lệ hoàn thành mặc định"
+    "默认补全倍率": "Tỷ lệ hoàn thành mặc định",
+    "导入 Codex 凭据": "Nhập thông tin xác thực Codex",
+    "JSON 文件": "Tệp JSON",
+    "凭据 JSON": "JSON thông tin xác thực",
+    "名称前缀": "Tiền tố tên",
+    "已有凭据": "Thông tin xác thực hiện có",
+    "跳过": "Bỏ qua",
+    "正在导入...": "Đang nhập...",
+    "必须提供凭据 JSON": "Bắt buộc phải có JSON thông tin xác thực",
+    "凭据 JSON 无效": "JSON thông tin xác thực không hợp lệ",
+    "凭据数组只能包含 JSON 对象": "Mảng thông tin xác thực chỉ được chứa các đối tượng JSON",
+    "凭据 JSON 必须是对象或数组": "JSON thông tin xác thực phải là một đối tượng hoặc mảng",
+    "每次最多可导入 1000 个凭据": "Chỉ có thể nhập tối đa 1.000 thông tin xác thực mỗi lần",
+    "导入凭据失败": "Không thể nhập thông tin xác thực",
+    "Codex 凭据导入完成：新建 {{created}} 个，更新 {{updated}} 个，跳过 {{skipped}} 个，无效 {{invalid}} 个": "Đã nhập thông tin xác thực Codex: tạo {{created}}, cập nhật {{updated}}, bỏ qua {{skipped}}, không hợp lệ {{invalid}}",
+    "必填项不能为空": "Các trường bắt buộc không được để trống"
   }
 }
