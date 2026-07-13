@@ -73,6 +73,42 @@ export type CodexCredentialRefreshResponse = {
   }
 }
 
+export type CodexCredentialImportRecord = {
+  id_token?: string
+  access_token?: string
+  refresh_token?: string
+  account_id?: string
+  chatgpt_account_id?: string
+  last_refresh?: string
+  email?: string
+  type?: string
+  expired?: string
+  expires_at?: string | number
+  disabled?: boolean
+}
+
+export type CodexCredentialImportRequest = {
+  credentials: CodexCredentialImportRecord[]
+  options: {
+    name_prefix: string
+    group: string
+    tag: string
+    duplicate_policy: 'skip' | 'update'
+  }
+}
+
+export type CodexCredentialImportResponse = {
+  success: boolean
+  message?: string
+  data?: {
+    created: number
+    updated: number
+    skipped: number
+    invalid: number
+    errors?: Array<{ index: number; message: string }>
+  }
+}
+
 // ============================================================================
 // Base Channel CRUD Operations
 // ============================================================================
@@ -316,6 +352,17 @@ export async function refreshCodexCredential(
   const res = await api.post(
     `/api/channel/${channelId}/codex/refresh`,
     {},
+    channelActionConfig()
+  )
+  return res.data
+}
+
+export async function importCodexCredentials(
+  data: CodexCredentialImportRequest
+): Promise<CodexCredentialImportResponse> {
+  const res = await api.post(
+    '/api/channel/codex/import',
+    data,
     channelActionConfig()
   )
   return res.data

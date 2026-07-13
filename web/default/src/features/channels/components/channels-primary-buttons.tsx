@@ -29,6 +29,7 @@ import {
   SortAsc,
   RefreshCw,
   ArrowUpFromLine,
+  FileKey2,
 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -65,6 +66,7 @@ import {
   handleUpdateAllBalances,
 } from '../lib'
 import { useChannels } from './channels-provider'
+import { CodexCredentialImportDialog } from './dialogs/codex-credential-import-dialog'
 
 export function ChannelsPrimaryButtons() {
   const { t } = useTranslation()
@@ -82,6 +84,7 @@ export function ChannelsPrimaryButtons() {
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
+  const [showCodexImportDialog, setShowCodexImportDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
   const canEditSensitive = hasPermission(
@@ -232,6 +235,22 @@ export function ChannelsPrimaryButtons() {
             <DropdownMenuSeparator />
 
             <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                if (!canEditSensitive) return
+                setShowCodexImportDialog(true)
+              }}
+              disabled={!canEditSensitive}
+            >
+              {t('Import Codex Credentials')}
+              <DropdownMenuShortcut>
+                <FileKey2 className='h-4 w-4' />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+
+            <DropdownMenuSeparator />
+
+            <DropdownMenuItem
               onClick={() => upstream.detectAllUpdates()}
               disabled={upstream.detectAllLoading}
             >
@@ -324,6 +343,11 @@ export function ChannelsPrimaryButtons() {
             setIsRepairingConsistency(false)
           }
         }}
+      />
+
+      <CodexCredentialImportDialog
+        open={showCodexImportDialog}
+        onOpenChange={setShowCodexImportDialog}
       />
     </>
   )

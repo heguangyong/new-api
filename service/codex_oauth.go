@@ -153,6 +153,22 @@ func ExtractEmailFromJWT(token string) (string, bool) {
 	return s, true
 }
 
+func ExtractExpirationFromJWT(token string) (time.Time, bool) {
+	claims, ok := decodeJWTClaims(token)
+	if !ok {
+		return time.Time{}, false
+	}
+	raw, ok := claims["exp"]
+	if !ok {
+		return time.Time{}, false
+	}
+	seconds, ok := raw.(float64)
+	if !ok || seconds <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(seconds), 0).UTC(), true
+}
+
 func decodeJWTClaims(token string) (map[string]any, bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
