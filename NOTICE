@@ -26,6 +26,14 @@ mark their changes in accordance with AGPLv3 Section 7(c).
 
 ==== Third-Party Notices ====
 
+GPT K12 Console
+Copyright (c) 2026 GPT K12 Console contributors
+
+Portions under services/k12-worker are derived from GPT K12 Console and are
+licensed under the MIT License. The upstream license is preserved at
+services/k12-worker/LICENSE. Integrated changes are marked by repository
+history and distributed under this project's applicable terms.
+
 This product includes third-party open source software. Copyright notices and
 license terms for direct third-party dependencies are listed in
 THIRD-PARTY-LICENSES.md.

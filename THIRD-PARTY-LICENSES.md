@@ -327,6 +327,13 @@ PERFORMANCE OF THIS SOFTWARE.
 
 ### MIT
 
+#### GPT K12 Console
+
+The internal worker under `services/k12-worker` is derived from
+`BFanSYe/K12-Space-Automation` at commit `b941a443284401c6bc661eb82d708bd7b8269bce`.
+Copyright (c) 2026 GPT K12 Console contributors. It is licensed under MIT; the
+complete upstream license is preserved in `services/k12-worker/LICENSE`.
+
 MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -372,4 +379,3 @@ this software, either in source code form or as a compiled binary, for any
 purpose, commercial or non-commercial, and by any means.
 
 For more information, please refer to https://unlicense.org/
-

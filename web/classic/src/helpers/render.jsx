@@ -80,6 +80,7 @@ import {
   Package,
   Server,
   CalendarClock,
+  Workflow,
 } from 'lucide-react';
 import {
   SiAtlassian,
@@ -138,6 +139,8 @@ export function getLucideIcon(key, selected = false) {
       return <CreditCard {...commonProps} color={iconColor} />;
     case 'channel':
       return <Layers {...commonProps} color={iconColor} />;
+    case 'k12':
+      return <Workflow {...commonProps} color={iconColor} />;
     case 'redemption':
       return <Gift {...commonProps} color={iconColor} />;
     case 'user':

@@ -1,0 +1,7509 @@
+﻿import {createHash, randomInt, randomUUID} from "node:crypto";
+import {existsSync} from "node:fs";
+import {timingSafeEqual} from "node:crypto";
+import {appendFile, mkdir, readFile, rename, stat, unlink, writeFile} from "node:fs/promises";
+import {createServer, type IncomingMessage, type ServerResponse} from "node:http";
+import path from "node:path";
+import {fileURLToPath, pathToFileURL} from "node:url";
+import {fetch as undiciFetch, ProxyAgent} from "undici";
+
+type K12Route = "request" | "accept";
+type TaskStatus = "queued" | "running" | "success" | "failed" | "canceled";
+type LogLevel = "info" | "ok" | "warn" | "error";
+type TaskKind = "k12" | "at-repair";
+type JsonOutFormat = "sub2api" | "cpa";
+type EmailOtpMode = "auto" | "manual" | "smsbower-mail" | "emailnator";
+type GmailMailProvider = "smsbower" | "emailnator";
+
+interface AppConfig {
+  port: number;
+  referenceBundlePath: string;
+  defaultPassword: string;
+  defaultProxyUrl: string;
+  openaiProxyUrls: string[];
+  openaiFetchTimeoutMs: number;
+  mailApiBaseUrl: string;
+  workspaceIds: string[];
+  route: K12Route;
+  joinIntervalMs: number;
+  joinMaxRetries: number;
+  taskConcurrency: number;
+  runWorkspaceJoin: boolean;
+  runSub2Api: boolean;
+  sub2apiNoRtMode: boolean;
+  sub2apiUrl: string;
+  sub2apiEmail: string;
+  sub2apiPassword: string;
+  sub2apiGroupName: string;
+  sub2apiProxyName: string;
+  sub2apiAccountPriority: number;
+  sub2apiConcurrency: number;
+  sub2apiAutoRefillEnabled: boolean;
+  sub2apiRefillGroupName: string;
+  sub2apiRefillThreshold: number;
+  sub2apiRefillEmailCount: number;
+  sub2apiRefillIntervalMs: number;
+  sub2apiRefillDeepCheckEnabled: boolean;
+  gmailMailProvider: GmailMailProvider;
+  smsBowerMailEnabled: boolean;
+  smsBowerApiKey: string;
+  smsBowerMailBaseUrl: string;
+  smsBowerMailService: string;
+  smsBowerMailDomain: string;
+  smsBowerMailMaxPrice: string;
+  smsBowerGmailFissionEnabled: boolean;
+  smsBowerGmailFissionCount: number;
+  emailnatorBaseUrl: string;
+  emailnatorEmailType: string;
+  requireChatgptAccountId: boolean;
+  tokenOut: string;
+  jsonOutDir: string;
+  jsonOutFormat: JsonOutFormat;
+}
+
+type EmailStatus = "free" | "running" | "success" | "failed" | "banned";
+
+interface EmailRecord {
+  id: string;
+  email: string;
+  parentEmail?: string;
+  otpMode?: EmailOtpMode;
+  password: string;
+  mailboxUrl: string;
+  clientId?: string;
+  refreshToken?: string;
+  raw: string;
+  status: EmailStatus;
+  importedAt: string;
+  updatedAt: string;
+  lastTaskId?: string;
+  lastError?: string;
+  lastAccessTokenHash?: string;
+  loginBaseWorkspaceId?: string;
+  loginBaseWorkspaceUpdatedAt?: string;
+  visibleWorkspaceIds?: string[];
+  visibleWorkspaceIdsUpdatedAt?: string;
+  invalidAuthWorkspaceIds?: string[];
+  sub2apiAccount?: string;
+  smsBowerMailId?: string;
+  smsBowerMailRoot?: string;
+  smsBowerMailCost?: number;
+  smsBowerMailClosedAt?: string;
+  smsBowerMailCloseStatus?: number;
+  smsBowerFissionChildrenRemaining?: number;
+  smsBowerFissionChildrenCreatedAt?: string;
+  smsBowerFissionParentEmailId?: string;
+  smsBowerMailUsedCodes?: string[];
+  emailnatorSessionCookie?: string;
+  emailnatorXsrfToken?: string;
+  emailnatorBaseUrl?: string;
+  emailnatorUsedCodes?: string[];
+  emailnatorUsedMessageIds?: string[];
+  emailnatorBaselineMessageIds?: string[];
+}
+
+interface SmsBowerAccountSnapshot {
+  enabled: boolean;
+  apiKeyPresent: boolean;
+  apiKeyMasked: string;
+  ok: boolean;
+  balance?: number;
+  currency: string;
+  localSpend: number;
+  rentedCount: number;
+  closedCount: number;
+  fetchedAt: string;
+  error?: string;
+}
+
+interface K12WorkspaceResult {
+  workspaceId: string;
+  route: K12Route;
+  ok: boolean;
+  status: number;
+  body: string;
+  attempt: number;
+}
+
+interface TaskLog {
+  at: string;
+  level: LogLevel;
+  message: string;
+}
+
+interface K12Task {
+  id: string;
+  kind?: TaskKind;
+  emailId: string;
+  email: string;
+  status: TaskStatus;
+  route: K12Route;
+  workspaceIds: string[];
+  workspaceBatchId?: string;
+  workspaceBatchIndex?: number;
+  workspaceBatchTotal?: number;
+  runAfter?: string;
+  autoRetryCount?: number;
+  runWorkspaceJoin: boolean;
+  runSub2Api: boolean;
+  sub2apiNoRtMode?: boolean;
+  sub2apiGroupName: string;
+  createdAt: string;
+  updatedAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  cancelRequested?: boolean;
+  error?: string;
+  openaiProxyUrl?: string;
+  openaiProxySlot?: number;
+  accessToken?: string;
+  accessTokenHash?: string;
+  accessTokenPreview?: string;
+  accessTokenEmail?: string;
+  accessTokenExpiresAt?: string;
+  accessTokenLiveness?: "unknown" | "alive" | "inactive" | "banned" | "error";
+  accessTokenLivenessStatus?: number;
+  accessTokenLivenessMessage?: string;
+  accessTokenLivenessCheckedAt?: string;
+  workspaceResults: K12WorkspaceResult[];
+  sub2apiAccount?: string;
+  jsonOutFile?: string;
+  jsonOutFormat?: JsonOutFormat;
+  waitingOtp?: boolean;
+  waitingOtpLabel?: string;
+  waitingOtpEmail?: string;
+  waitingOtpSince?: string;
+  smsBowerFissionRemainingAfterThis?: number;
+  logs: TaskLog[];
+}
+
+interface ParsedEmailLine {
+  email: string;
+  otpMode?: EmailOtpMode;
+  password: string;
+  mailboxUrl: string;
+  clientId?: string;
+  refreshToken?: string;
+  raw: string;
+}
+
+interface Sub2ApiRefillResult {
+  checkedAt: string;
+  source: "manual" | "timer";
+  groupName: string;
+  groupLabel: string;
+  threshold: number;
+  refillEmailCount: number;
+  deepCheckEnabled: boolean;
+  totalAccounts: number;
+  matchedAccounts: number;
+  basicNormalAccounts: number;
+  normalAccounts: number;
+  deepChecked: number;
+  deepOk: number;
+  deepFailed: number;
+  pendingTasks: number;
+  availableEmails: number;
+  shouldRefill: boolean;
+  createdTasks: number;
+  skippedRunning: number;
+  missing: number;
+  message: string;
+  samples: string[];
+}
+
+interface Sub2ApiRefillHistoryEntry extends Partial<Sub2ApiRefillResult> {
+  id: string;
+  checkedAt: string;
+  ok: boolean;
+  source: "manual" | "timer";
+  message: string;
+  error?: string;
+}
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const rootDir = path.resolve(__dirname, "..");
+const dataDir = path.join(rootDir, "data");
+const configFile = path.join(dataDir, "config.json");
+const emailsFile = path.join(dataDir, "emails.json");
+const tasksFile = path.join(dataDir, "tasks.json");
+const sub2apiRefillHistoryFile = path.join(dataDir, "sub2api-refill-history.json");
+const compatConfigFile = path.join(rootDir, "config.json");
+const defaultJsonOutDir = path.join(rootDir, "json");
+
+const DEFAULT_REFERENCE_BUNDLE = rootDir;
+const DEFAULT_WORKSPACE_ID = "631e1603-06cf-4f0b-b79b-d09fbfcfe98d";
+const CHATGPT_BASE_URL = "https://chatgpt.com";
+const AUTH_BASE_URL = "https://auth.openai.com";
+const AUTH_EMAIL_OTP_SEND_URL = `${AUTH_BASE_URL}/api/accounts/email-otp/send`;
+const AUTH_PASSWORDLESS_SEND_OTP_URL = `${AUTH_BASE_URL}/api/accounts/passwordless/send-otp`;
+const AUTH_CREATE_ACCOUNT_PASSWORD_URL = `${AUTH_BASE_URL}/create-account/password`;
+const AUTH_ABOUT_YOU_URL = `${AUTH_BASE_URL}/about-you`;
+const AUTH_WORKSPACE_URL = `${AUTH_BASE_URL}/workspace`;
+const AUTH_WORKSPACE_SELECT_URL = `${AUTH_BASE_URL}/api/accounts/workspace/select`;
+const AUTH_CHOOSE_ACCOUNT_URL = `${AUTH_BASE_URL}/choose-an-account`;
+const CODEX_CONSENT_URL = `${AUTH_BASE_URL}/sign-in-with-chatgpt/codex/consent`;
+const DEFAULT_OAUTH_REDIRECT_URI = "http://localhost:1455/auth/callback";
+const CHATGPT_ACCOUNTS_CHECK_PATH = "/backend-api/accounts/check/v4-2023-04-27";
+const CHATGPT_CODEX_RESPONSES_URL = `${CHATGPT_BASE_URL}/backend-api/codex/responses`;
+const DEFAULT_AT_LIVENESS_MODEL = "gpt-5.5";
+const MANUAL_OTP_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_SMSBOWER_MAIL_BASE_URL = "https://smsbower.page/api/mail";
+const DEFAULT_SMSBOWER_HANDLER_URL = "https://smsbower.page/stubs/handler_api.php";
+const DEFAULT_EMAILNATOR_BASE_URL = "https://www.emailnator.com";
+const K12_WORKSPACE_SWITCH_TOKEN_RETRIES = 6;
+const MAX_OPENAI_PROXY_URLS = 10;
+const OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS = [
+  3 * 60 * 1000,
+  3 * 60 * 1000,
+  3 * 60 * 1000,
+  3 * 60 * 1000,
+  3 * 60 * 1000,
+];
+const OPENAI_RATE_LIMIT_AUTO_RETRY_MAX = OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS.length;
+const SENTINEL_SDK_URL = "https://sentinel.openai.com/sentinel/20260219f9f6/sdk.js";
+const SENTINEL_SDK_PATCH_HOOK = "t.init=we,t.sessionObserverToken=async function(t){";
+const sentinelSdkFile = path.join(rootDir, "sdk.js");
+const WORKSPACE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const WORKSPACE_ID_PATTERN_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ig;
+const MAX_INVALID_AUTH_WORKSPACE_IDS = 50;
+const SERVER_STARTED_AT_MS = Date.now();
+const SERVER_SOURCE_STALE_GRACE_MS = 1000;
+const ZEPHYR_MAIL_HOST = "mail.zephyr.baby";
+
+let appConfig: AppConfig;
+let emails: EmailRecord[] = [];
+let tasks: K12Task[] = [];
+let sub2apiRefillHistory: Sub2ApiRefillHistoryEntry[] = [];
+let activeWorkers = 0;
+const manualOtpWaiters = new Map<string, {resolve: (code: string) => void; reject: (error: Error) => void; expiresAt: number}>();
+let sub2apiRefillTimer: ReturnType<typeof setInterval> | undefined;
+let taskSchedulerTimer: ReturnType<typeof setTimeout> | undefined;
+let sub2apiRefillRunning = false;
+let sub2apiRefillLastCheckedAt = "";
+let sub2apiRefillNextCheckAt = "";
+let sub2apiRefillLastError = "";
+let sub2apiRefillLastResult: Sub2ApiRefillResult | null = null;
+const fileWriteQueues = new Map<string, Promise<void>>();
+const tokenOutLinesByPath = new Map<string, Set<string>>();
+
+const automationEnabled = asBoolean(process.env.K12_AUTOMATION_ENABLED, false);
+const sentinelEnabled = asBoolean(process.env.K12_SENTINEL_ENABLED, false);
+const webUiEnabled = asBoolean(process.env.K12_WEB_UI_ENABLED, false);
+
+export function secureTokenEqual(candidate: string, expected: string): boolean {
+  const candidateDigest = createHash("sha256").update(candidate).digest();
+  const expectedDigest = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(candidateDigest, expectedDigest);
+}
+
+function isInternalRequest(req: IncomingMessage): boolean {
+  const authorization = asString(req.headers.authorization);
+  const bearer = authorization.toLowerCase().startsWith("bearer ")
+    ? authorization.slice(7).trim()
+    : "";
+  const headerToken = asString(req.headers["x-k12-internal-token"]);
+  const candidate = headerToken || bearer;
+  const expected = asString(process.env.K12_INTERNAL_TOKEN);
+  return Boolean(expected && candidate && secureTokenEqual(candidate, expected));
+}
+
+export function automationMutationBlocked(method: string, pathname: string): boolean {
+  if (method !== "POST") return false;
+  if (pathname === "/api/tasks" || pathname === "/api/tasks/repair-at") return true;
+  if (pathname === "/api/sub2api/refill/start") return true;
+  return /^\/api\/tasks\/[^/]+\/retry$/.test(pathname);
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function asString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value.trim() : fallback;
+}
+
+function asBoolean(value: unknown, fallback = false): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(text)) return true;
+    if (["0", "false", "no", "off"].includes(text)) return false;
+  }
+  return fallback;
+}
+
+function asNumber(value: unknown, fallback: number, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+function parseStringList(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean);
+  }
+  return String(value ?? "")
+    .split(/[\r\n,;，；]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function uniqueStringList(values: string[]): string[] {
+  return Array.from(new Set(values.map((item) => item.trim()).filter(Boolean)));
+}
+
+function normalizeWorkspaceId(value: unknown): string {
+  const text = String(value ?? "").trim();
+  return WORKSPACE_ID_PATTERN.test(text) ? text : "";
+}
+
+function normalizeWorkspaceIdList(value: unknown): string[] {
+  const items = Array.isArray(value) ? value : parseStringList(value);
+  return Array.from(new Set(items.map(normalizeWorkspaceId).filter(Boolean).map((item) => item.toLowerCase())))
+    .map((lower) => items.map(normalizeWorkspaceId).find((item) => item.toLowerCase() === lower) || lower);
+}
+
+function normalizeProxyValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : String(value ?? "").trim();
+}
+
+function normalizeOpenAIProxyUrls(value: unknown, fallbackFirst: unknown = ""): string[] {
+  const values = Array.isArray(value)
+    ? value.map((item) => normalizeProxyValue(item))
+    : value === undefined
+      ? []
+      : parseStringList(value).map((item) => normalizeProxyValue(item));
+  const limited = values.slice(0, MAX_OPENAI_PROXY_URLS);
+  if (!limited.length) limited.push(normalizeProxyValue(fallbackFirst));
+  if (!limited.length) limited.push("");
+  return limited;
+}
+
+function openAIProxyUrlForSlot(slot: number): string {
+  const value = normalizeProxyValue(appConfig.openaiProxyUrls?.[slot]);
+  return value || "direct";
+}
+
+function maskProxyUrl(value: string): string {
+  const text = normalizeProxyValue(value);
+  if (!text || text.toLowerCase() === "direct") return "direct";
+  try {
+    const url = new URL(text);
+    if (url.username) url.username = "***";
+    if (url.password) url.password = "***";
+    return url.toString();
+  } catch {
+    return maskSecret(text, 12, 8);
+  }
+}
+
+function parseSub2ApiGroupNames(value: unknown): string[] {
+  const source = Array.isArray(value)
+    ? value.flatMap((item) => parseStringList(item))
+    : parseStringList(value);
+  const names = uniqueStringList(source);
+  return names.length ? names : ["k12"];
+}
+
+function primarySub2ApiGroupName(value: unknown): string {
+  return parseSub2ApiGroupNames(value)[0] || "k12";
+}
+
+function normalizePositiveId(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function normalizeJsonOutFormat(value: unknown): JsonOutFormat {
+  return String(value || "").trim().toLowerCase() === "cpa" ? "cpa" : "sub2api";
+}
+
+function normalizeGmailMailProvider(value: unknown): GmailMailProvider {
+  return String(value || "").trim().toLowerCase() === "emailnator" ? "emailnator" : "smsbower";
+}
+
+function maskSecret(value: string, head = 4, tail = 4): string {
+  const text = String(value || "");
+  if (!text) return "";
+  if (text.length <= head + tail + 3) return `${text.slice(0, Math.min(2, text.length))}***`;
+  return `${text.slice(0, head)}...${text.slice(-tail)}`;
+}
+
+function tokenHash(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function tokenPreview(token: string): string {
+  if (!token) return "";
+  return token.length <= 24 ? maskSecret(token, 8, 6) : `${token.slice(0, 18)}...${token.slice(-10)}`;
+}
+
+function stableId(value: string): string {
+  return createHash("sha1").update(value.toLowerCase()).digest("hex").slice(0, 16);
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> {
+  const part = token.split(".")[1] || "";
+  if (!part) return {};
+  const normalized = part.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  try {
+    return JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function jwtAuthObject(payload: Record<string, unknown>): Record<string, unknown> {
+  const auth = payload["https://api.openai.com/auth"];
+  return auth && typeof auth === "object" && !Array.isArray(auth) ? auth as Record<string, unknown> : {};
+}
+
+function jwtChatGptAccountId(payload: Record<string, unknown>): string {
+  const auth = jwtAuthObject(payload);
+  return asString(payload["https://api.openai.com/auth.chatgpt_account_id"] || auth.chatgpt_account_id || payload.chatgpt_account_id);
+}
+
+function jwtChatGptPlanType(payload: Record<string, unknown>): string {
+  const auth = jwtAuthObject(payload);
+  return asString(payload["https://api.openai.com/auth.chatgpt_plan_type"] || auth.chatgpt_plan_type || payload.chatgpt_plan_type);
+}
+
+function decodeBase64UrlJson(value: string): unknown {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+  return JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as unknown;
+}
+
+function summarizeToken(token: string): {hash: string; preview: string; email: string; expiresAt: string; accountId: string; planType: string} {
+  const payload = decodeJwtPayload(token);
+  const profile = (payload["https://api.openai.com/profile"] || {}) as Record<string, unknown>;
+  const exp = Number(payload.exp || 0);
+  return {
+    hash: tokenHash(token),
+    preview: tokenPreview(token),
+    email: asString(profile.email || payload.email),
+    expiresAt: exp > 0 ? new Date(exp * 1000).toISOString() : "",
+    accountId: jwtChatGptAccountId(payload),
+    planType: jwtChatGptPlanType(payload),
+  };
+}
+
+function oauthBrowserHeaders(client: any, extra: Record<string, string> = {}): Record<string, string> {
+  const profile = client?.deviceProfile || {};
+  const hints = client?.clientHints || {};
+  return {
+    accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "accept-language": profile.acceptLanguage || "zh-CN,zh;q=0.9,en;q=0.8",
+    "user-agent": client?.userAgent || "Mozilla/5.0 K12SpaceConsole/0.1",
+    ...(hints.secChUa ? {"sec-ch-ua": hints.secChUa} : {}),
+    ...(hints.secChUaFullVersionList ? {"sec-ch-ua-full-version-list": hints.secChUaFullVersionList} : {}),
+    ...(hints.secChUaMobile ? {"sec-ch-ua-mobile": hints.secChUaMobile} : {}),
+    ...(hints.secChUaPlatform ? {"sec-ch-ua-platform": hints.secChUaPlatform} : {}),
+    ...(hints.secChUaPlatformVersion ? {"sec-ch-ua-platform-version": hints.secChUaPlatformVersion} : {}),
+    ...(hints.secChViewportWidth ? {"sec-ch-viewport-width": hints.secChViewportWidth} : {}),
+    ...extra,
+  };
+}
+
+async function readJson<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    return JSON.parse(await readFile(filePath, "utf8")) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function runFileWriteQueued<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+  const key = path.resolve(filePath);
+  const previous = fileWriteQueues.get(key) || Promise.resolve();
+  const current = previous.catch(() => undefined).then(operation);
+  const next = current.then(() => undefined, () => undefined);
+  fileWriteQueues.set(key, next);
+  next.finally(() => {
+    if (fileWriteQueues.get(key) === next) fileWriteQueues.delete(key);
+  });
+  return current;
+}
+
+async function writeJson(filePath: string, value: unknown): Promise<void> {
+  await runFileWriteQueued(filePath, async () => {
+    const dir = path.dirname(filePath);
+    await mkdir(dir, {recursive: true});
+    const tempFile = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tempFile, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+      await rename(tempFile, filePath);
+    } catch (error) {
+      await unlink(tempFile).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+function buildDownloadFetchOptions(): {dispatcher?: ProxyAgent} {
+  const proxyUrl = appConfig?.defaultProxyUrl || process.env.DEFAULT_PROXY_URL || process.env.OPENAI_PROXY_URL || "";
+  if (!proxyUrl || proxyUrl === "direct") return {};
+  return {dispatcher: new ProxyAgent(proxyUrl)};
+}
+
+async function ensureSentinelSdk(): Promise<void> {
+  try {
+    const existing = await readFile(sentinelSdkFile, "utf8");
+    if (existing.includes(SENTINEL_SDK_PATCH_HOOK)) return;
+    console.warn("本地 sdk.js 存在但版本不匹配，准备重新下载 Sentinel SDK");
+  } catch {
+    // Missing sdk.js is expected on first start.
+  }
+
+  console.log(`下载 Sentinel SDK: ${SENTINEL_SDK_URL}`);
+  const response = await undiciFetch(SENTINEL_SDK_URL, {
+    ...buildDownloadFetchOptions(),
+    headers: {
+      accept: "application/javascript,*/*;q=0.8",
+      "user-agent": "Mozilla/5.0 K12SpaceConsole/0.1",
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`下载 Sentinel SDK 失败: HTTP ${response.status}`);
+  }
+  const source = await response.text();
+  if (!source.includes(SENTINEL_SDK_PATCH_HOOK)) {
+    throw new Error("下载的 Sentinel SDK 不含预期 patch hook，可能版本已更新");
+  }
+  await writeFile(sentinelSdkFile, source, "utf8");
+  console.log(`Sentinel SDK 已缓存: ${sentinelSdkFile}`);
+}
+
+async function readReferenceConfig(referenceBundlePath: string): Promise<Record<string, unknown>> {
+  const refConfigPath = path.join(referenceBundlePath, "codex_register", "config.json");
+  return readJson<Record<string, unknown>>(refConfigPath, {});
+}
+
+async function defaultConfig(): Promise<AppConfig> {
+  const referenceBundlePath = DEFAULT_REFERENCE_BUNDLE;
+  const ref = await readReferenceConfig(referenceBundlePath);
+  const tokenOut = path.join(rootDir, "pool_tokens.txt");
+  return {
+    port: asNumber(process.env.PORT, 8796, 1, 65535),
+    referenceBundlePath,
+    defaultPassword: asString(ref.defaultPassword, "ChangeMe123!"),
+    defaultProxyUrl: asString(ref.defaultProxyUrl, ""),
+    openaiProxyUrls: normalizeOpenAIProxyUrls(ref.openaiProxyUrls, ref.defaultProxyUrl),
+    openaiFetchTimeoutMs: 45000,
+    mailApiBaseUrl: asString(ref.mailApiBaseUrl, ""),
+    workspaceIds: [DEFAULT_WORKSPACE_ID],
+    route: "request",
+    joinIntervalMs: 1500,
+    joinMaxRetries: 2,
+    taskConcurrency: 1,
+    runWorkspaceJoin: true,
+    runSub2Api: true,
+    sub2apiNoRtMode: false,
+    sub2apiUrl: asString(ref.sub2apiUrl, ""),
+    sub2apiEmail: asString(ref.sub2apiEmail, ""),
+    sub2apiPassword: asString(ref.sub2apiPassword, ""),
+    sub2apiGroupName: "k12",
+    sub2apiProxyName: asString(ref.sub2apiProxyName, ""),
+    sub2apiAccountPriority: asNumber(ref.sub2apiAccountPriority, 1, 1),
+    sub2apiConcurrency: asNumber(ref.sub2apiConcurrency, 10, 1),
+    sub2apiAutoRefillEnabled: false,
+    sub2apiRefillGroupName: "k12",
+    sub2apiRefillThreshold: 5,
+    sub2apiRefillEmailCount: 5,
+    sub2apiRefillIntervalMs: 5 * 60 * 1000,
+    sub2apiRefillDeepCheckEnabled: false,
+    gmailMailProvider: "smsbower",
+    smsBowerMailEnabled: false,
+    smsBowerApiKey: "",
+    smsBowerMailBaseUrl: DEFAULT_SMSBOWER_MAIL_BASE_URL,
+    smsBowerMailService: "openai",
+    smsBowerMailDomain: "gmail.com",
+    smsBowerMailMaxPrice: "",
+    smsBowerGmailFissionEnabled: false,
+    smsBowerGmailFissionCount: 1,
+    emailnatorBaseUrl: DEFAULT_EMAILNATOR_BASE_URL,
+    emailnatorEmailType: "plusGmail",
+    requireChatgptAccountId: true,
+    tokenOut,
+    jsonOutDir: defaultJsonOutDir,
+    jsonOutFormat: "sub2api",
+  };
+}
+
+async function loadConfig(): Promise<AppConfig> {
+  const base = await defaultConfig();
+  const saved = await readJson<Partial<AppConfig>>(configFile, {});
+  return normalizeConfig({...base, ...saved});
+}
+
+function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
+  const workspaceIds = parseStringList(raw.workspaceIds).length
+    ? parseStringList(raw.workspaceIds)
+    : [DEFAULT_WORKSPACE_ID];
+  const route = raw.route === "accept" ? "accept" : "request";
+  const openaiProxyUrls = normalizeOpenAIProxyUrls(raw.openaiProxyUrls, raw.defaultProxyUrl);
+  return {
+    port: asNumber(raw.port, 8796, 1, 65535),
+    referenceBundlePath: DEFAULT_REFERENCE_BUNDLE,
+    defaultPassword: String(raw.defaultPassword || "ChangeMe123!"),
+    defaultProxyUrl: openaiProxyUrls[0] || "",
+    openaiProxyUrls,
+    openaiFetchTimeoutMs: asNumber(raw.openaiFetchTimeoutMs, 45000, 5000, 300000),
+    mailApiBaseUrl: asString(raw.mailApiBaseUrl),
+    workspaceIds,
+    route,
+    joinIntervalMs: asNumber(raw.joinIntervalMs, 1500, 0, 600000),
+    joinMaxRetries: asNumber(raw.joinMaxRetries, 2, 0, 10),
+    taskConcurrency: asNumber(raw.taskConcurrency, 1, 1, 10),
+    runWorkspaceJoin: asBoolean(raw.runWorkspaceJoin, true),
+    runSub2Api: asBoolean(raw.runSub2Api, true),
+    sub2apiNoRtMode: asBoolean(raw.sub2apiNoRtMode, false),
+    sub2apiUrl: asString(raw.sub2apiUrl),
+    sub2apiEmail: asString(raw.sub2apiEmail),
+    sub2apiPassword: String(raw.sub2apiPassword || ""),
+    sub2apiGroupName: asString(raw.sub2apiGroupName, "k12") || "k12",
+    sub2apiProxyName: asString(raw.sub2apiProxyName),
+    sub2apiAccountPriority: asNumber(raw.sub2apiAccountPriority, 1, 1),
+    sub2apiConcurrency: asNumber(raw.sub2apiConcurrency, 10, 1),
+    sub2apiAutoRefillEnabled: asBoolean(raw.sub2apiAutoRefillEnabled, false),
+    sub2apiRefillGroupName: asString(raw.sub2apiRefillGroupName, raw.sub2apiGroupName || "k12") || "k12",
+    sub2apiRefillThreshold: asNumber(raw.sub2apiRefillThreshold, 5, 0, 100000),
+    sub2apiRefillEmailCount: asNumber(raw.sub2apiRefillEmailCount, 5, 1, 500),
+    sub2apiRefillIntervalMs: asNumber(raw.sub2apiRefillIntervalMs, 5 * 60 * 1000, 10000, 24 * 60 * 60 * 1000),
+    sub2apiRefillDeepCheckEnabled: asBoolean(raw.sub2apiRefillDeepCheckEnabled, false),
+    gmailMailProvider: normalizeGmailMailProvider(raw.gmailMailProvider),
+    smsBowerMailEnabled: asBoolean(raw.smsBowerMailEnabled, false),
+    smsBowerApiKey: asString(raw.smsBowerApiKey),
+    smsBowerMailBaseUrl: normalizeSmsBowerMailBaseUrl(raw.smsBowerMailBaseUrl),
+    smsBowerMailService: asString(raw.smsBowerMailService, "openai") || "openai",
+    smsBowerMailDomain: asString(raw.smsBowerMailDomain, "gmail.com") || "gmail.com",
+    smsBowerMailMaxPrice: asString(raw.smsBowerMailMaxPrice),
+    smsBowerGmailFissionEnabled: asBoolean(raw.smsBowerGmailFissionEnabled, false),
+    smsBowerGmailFissionCount: asNumber(raw.smsBowerGmailFissionCount, 1, 1, 100),
+    emailnatorBaseUrl: normalizeEmailnatorBaseUrl(raw.emailnatorBaseUrl),
+    emailnatorEmailType: normalizeEmailnatorEmailType(raw.emailnatorEmailType),
+    requireChatgptAccountId: asBoolean(raw.requireChatgptAccountId, true),
+    tokenOut: asString(raw.tokenOut) || path.join(rootDir, "pool_tokens.txt"),
+    jsonOutDir: asString(raw.jsonOutDir) || defaultJsonOutDir,
+    jsonOutFormat: normalizeJsonOutFormat(raw.jsonOutFormat),
+  };
+}
+
+async function saveConfig(next: AppConfig): Promise<void> {
+  appConfig = normalizeConfig(next);
+  await writeJson(configFile, appConfig);
+  await ensureCompatBundleConfig();
+  configureSub2ApiRefillTimer();
+}
+
+async function ensureCompatBundleConfig(): Promise<void> {
+  const existing = await readJson<Record<string, unknown>>(compatConfigFile, {});
+  await writeJson(compatConfigFile, {
+    ...existing,
+    provider: asString(existing.provider, "hotmail"),
+    defaultPassword: appConfig.defaultPassword,
+    defaultProxyUrl: appConfig.defaultProxyUrl,
+    openaiProxyUrls: appConfig.openaiProxyUrls,
+    mailApiBaseUrl: appConfig.mailApiBaseUrl,
+    sub2apiNoRtMode: appConfig.sub2apiNoRtMode,
+    sub2apiUrl: appConfig.sub2apiUrl,
+    sub2apiEmail: appConfig.sub2apiEmail,
+    sub2apiPassword: appConfig.sub2apiPassword,
+    sub2apiGroupName: primarySub2ApiGroupName(appConfig.sub2apiGroupName),
+    sub2apiGroupNames: parseSub2ApiGroupNames(appConfig.sub2apiGroupName),
+    sub2apiProxyName: appConfig.sub2apiProxyName,
+    sub2apiAccountPriority: appConfig.sub2apiAccountPriority,
+    sub2apiConcurrency: appConfig.sub2apiConcurrency,
+    sub2apiAutoRefillEnabled: appConfig.sub2apiAutoRefillEnabled,
+    sub2apiRefillGroupName: appConfig.sub2apiRefillGroupName,
+    sub2apiRefillThreshold: appConfig.sub2apiRefillThreshold,
+    sub2apiRefillEmailCount: appConfig.sub2apiRefillEmailCount,
+    sub2apiRefillIntervalMs: appConfig.sub2apiRefillIntervalMs,
+    sub2apiRefillDeepCheckEnabled: appConfig.sub2apiRefillDeepCheckEnabled,
+    gmailMailProvider: appConfig.gmailMailProvider,
+    smsBowerMailEnabled: appConfig.smsBowerMailEnabled,
+    smsBowerApiKey: appConfig.smsBowerApiKey,
+    smsBowerMailBaseUrl: appConfig.smsBowerMailBaseUrl,
+    smsBowerMailService: appConfig.smsBowerMailService,
+    smsBowerMailDomain: appConfig.smsBowerMailDomain,
+    smsBowerMailMaxPrice: appConfig.smsBowerMailMaxPrice,
+    smsBowerGmailFissionEnabled: appConfig.smsBowerGmailFissionEnabled,
+    smsBowerGmailFissionCount: appConfig.smsBowerGmailFissionCount,
+    emailnatorBaseUrl: appConfig.emailnatorBaseUrl,
+    emailnatorEmailType: appConfig.emailnatorEmailType,
+    jsonOutDir: appConfig.jsonOutDir,
+    jsonOutFormat: appConfig.jsonOutFormat,
+  });
+}
+
+function publicConfig(config = appConfig): Record<string, unknown> {
+  return {
+    ...config,
+    defaultPassword: "",
+    defaultPasswordPresent: Boolean(config.defaultPassword),
+    defaultPasswordMasked: maskSecret(config.defaultPassword, 3, 3),
+    sub2apiPassword: "",
+    sub2apiPasswordPresent: Boolean(config.sub2apiPassword),
+    sub2apiPasswordMasked: maskSecret(config.sub2apiPassword, 3, 3),
+    smsBowerApiKey: "",
+    smsBowerApiKeyPresent: Boolean(config.smsBowerApiKey),
+    smsBowerApiKeyMasked: maskSecret(config.smsBowerApiKey, 4, 4),
+  };
+}
+
+function buildMicrosoftMailboxUrl(baseUrl: string, email: string, clientId: string, refreshToken: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) throw new Error("mailApiBaseUrl 为空，无法为四段邮箱生成接码 URL");
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const url = new URL(withProtocol);
+  if (!url.pathname || url.pathname === "/") {
+    url.pathname = "/api/GetLastEmails";
+  } else if (!url.pathname.endsWith("/api/GetLastEmails")) {
+    url.pathname = `${url.pathname.replace(/\/+$/g, "")}/api/GetLastEmails`;
+  }
+  url.searchParams.set("email", email);
+  url.searchParams.set("clientId", clientId);
+  url.searchParams.set("refreshToken", refreshToken);
+  url.searchParams.set("num", "2");
+  url.searchParams.set("boxType", "1");
+  return url.toString();
+}
+
+function parseEmailLine(line: string, config = appConfig): ParsedEmailLine | null {
+  const raw = line.trim();
+  if (!raw || raw.startsWith("#")) return null;
+  const parts = raw.split(/\s*-{4,}\s*|\t|,/).map((item) => item.trim()).filter(Boolean);
+  const email = parts.find((item) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item)) || "";
+  if (!email) return null;
+  const emailIndex = parts.findIndex((item) => item.toLowerCase() === email.toLowerCase());
+  const tail = emailIndex >= 0 ? parts.slice(emailIndex + 1) : parts.slice(1);
+  const directMailboxUrl = parts.find((item) => /^https?:\/\//i.test(item)) || "";
+  let password = tail.find((item) => item && !/^https?:\/\//i.test(item)) || config.defaultPassword;
+  let mailboxUrl = directMailboxUrl;
+  let clientId = "";
+  let refreshToken = "";
+
+  if (!mailboxUrl && tail.length >= 3) {
+    password = tail[0] || password;
+    clientId = tail[1] || "";
+    refreshToken = tail.slice(2).join("----");
+    if (clientId && refreshToken) {
+      mailboxUrl = buildMicrosoftMailboxUrl(config.mailApiBaseUrl, email, clientId, refreshToken);
+    }
+  }
+
+  if (!mailboxUrl) return null;
+  return {email, password, mailboxUrl, clientId, refreshToken, raw};
+}
+
+function parseManualEmailLine(line: string, config = appConfig): ParsedEmailLine | null {
+  const raw = line.trim();
+  if (!raw || raw.startsWith("#")) return null;
+  const match = raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+  const email = match?.[0] || "";
+  if (!email) return null;
+  const parts = raw.split(/\s*-{4,}\s*|\t|,/).map((item) => item.trim()).filter(Boolean);
+  const emailIndex = parts.findIndex((item) => item.toLowerCase() === email.toLowerCase());
+  const tail = emailIndex >= 0 ? parts.slice(emailIndex + 1) : parts.slice(1);
+  const password = tail.find((item) => item && !/^https?:\/\//i.test(item) && item.toLowerCase() !== "manual") || config.defaultPassword;
+  return {email, otpMode: "manual", password, mailboxUrl: "", raw};
+}
+
+function normalizeSmsBowerMailBaseUrl(value: unknown): string {
+  const raw = asString(value, DEFAULT_SMSBOWER_MAIL_BASE_URL) || DEFAULT_SMSBOWER_MAIL_BASE_URL;
+  try {
+    const url = new URL(raw);
+    if (url.hostname === "smsbower.app") url.hostname = "smsbower.page";
+    let pathname = url.pathname.replace(/\/+$/g, "");
+    if (!pathname || pathname === "/") pathname = "/api/mail";
+    if (/\/api\/mailRent$/i.test(pathname)) pathname = pathname.replace(/\/api\/mailRent$/i, "/api/mail");
+    if (!/\/api\/mail$/i.test(pathname)) {
+      if (/\/api$/i.test(pathname)) pathname = `${pathname}/mail`;
+      else if (!/\/(?:getActivation|getCode|setStatus)$/i.test(pathname)) pathname = "/api/mail";
+    }
+    pathname = pathname.replace(/\/(?:getActivation|getCode|setStatus)$/i, "");
+    url.pathname = pathname || "/api/mail";
+    url.search = "";
+    return url.toString().replace(/\/$/g, "");
+  } catch {
+    return DEFAULT_SMSBOWER_MAIL_BASE_URL;
+  }
+}
+
+function normalizeEmailnatorBaseUrl(value: unknown): string {
+  const raw = asString(value, DEFAULT_EMAILNATOR_BASE_URL) || DEFAULT_EMAILNATOR_BASE_URL;
+  try {
+    const url = new URL(raw);
+    url.pathname = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString().replace(/\/$/g, "");
+  } catch {
+    return DEFAULT_EMAILNATOR_BASE_URL;
+  }
+}
+
+function normalizeEmailnatorEmailType(value: unknown): string {
+  const text = asString(value, "plusGmail").trim();
+  const allowed = new Set(["domain", "plusGmail", "dotGmail", "googleMail"]);
+  return allowed.has(text) ? text : "plusGmail";
+}
+
+function smsBowerMailActionPath(action: string): string {
+  if (action === "getActivation") return "getActivation";
+  if (action === "getCode") return "getCode";
+  if (action === "setStatus") return "setStatus";
+  if (action === "getBalance") return "getBalance";
+  return action.replace(/^\/+/g, "");
+}
+
+function smsBowerMailServiceCode(value: unknown): string {
+  const service = asString(value, "openai").toLowerCase();
+  if (!service || service === "openai" || service === "chatgpt" || service === "chat-gpt" || service === "oa") {
+    return "dr";
+  }
+  return service;
+}
+
+function buildSmsBowerMailUrl(action: string, params: Record<string, string | number | undefined> = {}): URL {
+  const base = normalizeSmsBowerMailBaseUrl(appConfig.smsBowerMailBaseUrl);
+  const url = new URL(`${base}/${smsBowerMailActionPath(action)}`);
+  url.searchParams.set("api_key", appConfig.smsBowerApiKey);
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === "") continue;
+    url.searchParams.set(key, String(value));
+  }
+  return url;
+}
+
+function buildSmsBowerHandlerUrl(action: string, params: Record<string, string | number | undefined> = {}): URL {
+  const url = new URL(DEFAULT_SMSBOWER_HANDLER_URL);
+  url.searchParams.set("api_key", appConfig.smsBowerApiKey);
+  url.searchParams.set("action", action);
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === "") continue;
+    url.searchParams.set(key, String(value));
+  }
+  return url;
+}
+
+async function requestSmsBowerMail(action: string, params: Record<string, string | number | undefined> = {}): Promise<unknown> {
+  if (!appConfig.smsBowerApiKey) throw new Error("SMSBower API Key 未配置");
+  const url = buildSmsBowerMailUrl(action, params);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, {signal: controller.signal});
+    const text = await response.text();
+    let payload: unknown = text;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = text;
+    }
+    if (!response.ok) throw new Error(`SMSBower ${action} HTTP ${response.status}: ${text.slice(0, 300)}`);
+    if (typeof payload === "string" && /^(BAD_|NO_|ERROR|STATUS_CANCEL)/i.test(payload.trim())) {
+      throw new Error(`SMSBower ${action} 失败: ${payload.trim()}`);
+    }
+    if (payload && typeof payload === "object") {
+      const record = payload as Record<string, unknown>;
+      const status = String(record.status ?? record.code ?? "").trim().toLowerCase();
+      const message = asString(record.message || record.error || record.error_msg || record.msg);
+      if ((status === "0" || status === "false" || status === "error") && message) {
+        throw new Error(`SMSBower ${action} 失败: ${message}`);
+      }
+    }
+    return payload;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw new Error(`SMSBower ${action} 请求超时`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function requestSmsBowerHandler(action: string, params: Record<string, string | number | undefined> = {}): Promise<unknown> {
+  if (!appConfig.smsBowerApiKey) throw new Error("SMSBower API Key 未配置");
+  const url = buildSmsBowerHandlerUrl(action, params);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch(url, {signal: controller.signal});
+    const text = await response.text();
+    let payload: unknown = text;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = text;
+    }
+    if (!response.ok) throw new Error(`SMSBower ${action} HTTP ${response.status}: ${text.slice(0, 300)}`);
+    if (typeof payload === "string" && /^(BAD_|NO_|ERROR|STATUS_CANCEL)/i.test(payload.trim())) {
+      throw new Error(`SMSBower ${action} 失败: ${payload.trim()}`);
+    }
+    return payload;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") throw new Error(`SMSBower ${action} 请求超时`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function unwrapSmsBowerPayload(payload: unknown): Record<string, unknown> {
+  if (!payload || typeof payload !== "object") return {};
+  const record = payload as Record<string, unknown>;
+  for (const key of ["data", "result", "activation", "mail", "item"]) {
+    const value = record[key];
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  }
+  return record;
+}
+
+function parseSmsBowerActivation(payload: unknown): {id: string; email: string} {
+  if (typeof payload === "string") {
+    const text = payload.trim();
+    const match = text.match(/^(?:ACCESS_[A-Z_]+|ACCESS):([^:]+):(.+@[^\s:]+)$/i)
+      || text.match(/^([^:]+):(.+@[^\s:]+)$/);
+    if (match) return {id: match[1].trim(), email: match[2].trim()};
+  }
+  const record = unwrapSmsBowerPayload(payload);
+  const stringValue = (value: unknown) => value === undefined || value === null ? "" : String(value).trim();
+  const id = stringValue(record.id || record.activation_id || record.activationId || record.mail_id || record.mailId);
+  const email = stringValue(record.email || record.mail || record.address || record.login);
+  if (!id || !email) throw new Error(`SMSBower 获取邮箱返回格式异常: ${JSON.stringify(payload).slice(0, 500)}`);
+  return {id, email};
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function extractSmsBowerBalance(payload: unknown): number | undefined {
+  if (typeof payload === "number") return Number.isFinite(payload) ? payload : undefined;
+  if (typeof payload === "string") {
+    const match = payload.match(/ACCESS_BALANCE[:：]\s*(-?\d+(?:\.\d+)?)/i) ?? payload.match(/-?\d+(?:\.\d+)?/);
+    if (!match) return undefined;
+    return finiteNumber(match[1] ?? match[0]);
+  }
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  for (const key of ["balance", "Balance", "BALANCE", "money", "amount", "credits"]) {
+    if (key in record) {
+      const value = finiteNumber(record[key]);
+      if (value !== undefined) return value;
+    }
+  }
+  return extractSmsBowerBalance(record.data);
+}
+
+function extractSmsBowerCost(payload: unknown): number | undefined {
+  if (typeof payload === "string") {
+    const match = payload.match(/(?:cost|price|amount|价格|成本)[:=：]\s*(-?\d+(?:\.\d+)?)/i);
+    return match ? finiteNumber(match[1]) : undefined;
+  }
+  const record = unwrapSmsBowerPayload(payload);
+  for (const key of ["cost", "price", "amount", "activationCost", "activation_cost", "mailCost", "mail_cost"]) {
+    const value = finiteNumber(record[key]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function extractVerificationCode(payload: unknown): string {
+  if (typeof payload === "string") {
+    const text = payload.trim();
+    const statusMatch = text.match(/STATUS_OK:?\s*([0-9]{4,8})/i);
+    if (statusMatch) return statusMatch[1];
+    const codeMatch = text.match(/\b([0-9]{6})\b/);
+    return codeMatch?.[1] || "";
+  }
+  const record = unwrapSmsBowerPayload(payload);
+  for (const key of ["code", "sms", "text", "body", "message", "value"]) {
+    const value = asString(record[key]);
+    const match = value.match(/\b([0-9]{6})\b/);
+    if (match) return match[1];
+  }
+  return "";
+}
+
+function extractVerificationCodeFromText(value: unknown): string {
+  const text = String(value || "");
+  if (!isLikelyOpenAIOtpText(text)) return "";
+  const plainText = htmlToPlainText(text);
+  const patterns = [
+    /\b(?:OpenAI|ChatGPT|verification|security|login|sign[-\s]?in|code|验证码)\b[\s\S]{0,180}?\b([0-9][0-9\s-]{4,12}[0-9])\b/i,
+    /\b([0-9][0-9\s-]{4,12}[0-9])\b[\s\S]{0,120}?\b(?:OpenAI|ChatGPT|verification|security|login|sign[-\s]?in|code|验证码)\b/i,
+    /\b(?:enter|use)\s+(?:this\s+)?(?:temporary\s+)?(?:verification\s+)?code(?:\s+to\s+continue)?\s*:?\s*([0-9]{6})\b/i,
+    /\b(?:temporary\s+)?verification\s+code(?:\s+to\s+continue)?\s*:?\s*([0-9]{6})\b/i,
+    /\b(?:code|验证码|确认码)[^\d]{0,80}([0-9]{6})\b/i,
+  ];
+  for (const candidate of [plainText, text]) {
+    for (const pattern of patterns) {
+      const match = candidate.match(pattern);
+      if (!match) continue;
+      const code = match[1].replace(/\D/g, "");
+      if (code.length === 6) return code;
+    }
+  }
+  const plainCodes = Array.from(new Set((plainText.match(/\b[0-9]{6}\b/g) || [])));
+  if (plainCodes.length === 1) return plainCodes[0];
+  return "";
+}
+
+function decodeBasicHtmlEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, num: string) => String.fromCodePoint(parseInt(num, 10)));
+}
+
+function htmlToPlainText(value: string): string {
+  const withoutNoise = value
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|td|tr|table|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+  return decodeBasicHtmlEntities(withoutNoise).replace(/\s+/g, " ").trim();
+}
+
+function extractLooseVerificationCodeFromText(value: unknown): string {
+  const text = String(value || "");
+  for (const pattern of [
+    /\b(?:OpenAI|ChatGPT|verification|security|login|sign[-\s]?in|code|验证码)\b[\s\S]{0,180}?\b([0-9][0-9\s-]{4,12}[0-9])\b/i,
+    /\b([0-9][0-9\s-]{4,12}[0-9])\b[\s\S]{0,120}?\b(?:OpenAI|ChatGPT|verification|security|login|sign[-\s]?in|code|验证码)\b/i,
+    /\b([0-9]{6})\b/,
+  ]) {
+    const match = text.match(pattern);
+    if (!match) continue;
+    const code = match[1].replace(/\D/g, "");
+    if (code.length === 6) return code;
+  }
+  return "";
+}
+
+function isLikelyOpenAIOtpText(value: unknown): boolean {
+  return /openai|chatgpt|verification|verify|security|login|sign[-\s]?in|code|验证码|确认码|登录/i.test(String(value || ""));
+}
+
+function isLikelyEmailnatorOpenAIMessage(item: {from: string; subject: string}): boolean {
+  return isLikelyOpenAIOtpText(`${item.from}\n${item.subject}`) && /openai|chatgpt/i.test(`${item.from}\n${item.subject}`);
+}
+
+function maskOtpCode(code: string): string {
+  return code.length <= 2 ? "**" : `${code.slice(0, 2)}****`;
+}
+
+function parseSmsBowerTimestamp(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined;
+    return value > 1_000_000_000_000 ? value : value * 1000;
+  }
+  const text = String(value).trim();
+  if (!text) return undefined;
+  if (/^\d{10,13}$/.test(text)) return parseSmsBowerTimestamp(Number(text));
+  const withOffset = text.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(?:GMT|UTC)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+  if (withOffset) {
+    const [, y, mo, d, h, mi, s = "0", sign, oh, om = "0"] = withOffset;
+    const offsetMinutes = (Number(oh) * 60 + Number(om)) * (sign === "+" ? 1 : -1);
+    return Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)) - offsetMinutes * 60_000;
+  }
+  if (/(?:Z|GMT|UTC|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    const parsed = Date.parse(text.replace(" ", "T"));
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function extractSmsBowerCodeArrivalMs(payload: unknown): number | undefined {
+  const record = unwrapSmsBowerPayload(payload);
+  for (const key of [
+    "arrivedAt",
+    "arrivalAt",
+    "receivedAt",
+    "createdAt",
+    "updatedAt",
+    "arrival_time",
+    "arrive_time",
+    "received_at",
+    "created_at",
+    "updated_at",
+    "date",
+    "time",
+    "timestamp",
+  ]) {
+    const parsed = parseSmsBowerTimestamp(record[key]);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+async function getSmsBowerAccountSnapshot(): Promise<SmsBowerAccountSnapshot> {
+  const apiKeyPresent = Boolean(appConfig.smsBowerApiKey);
+  const base = {
+    enabled: appConfig.smsBowerMailEnabled,
+    apiKeyPresent,
+    apiKeyMasked: maskSecret(appConfig.smsBowerApiKey, 4, 4),
+    currency: "USD",
+    ...smsBowerLocalSpendSummary(),
+    fetchedAt: nowIso(),
+  };
+  if (!apiKeyPresent) {
+    return {...base, ok: false, error: "SMSBower API Key 未设置"};
+  }
+  try {
+    const payload = await requestSmsBowerHandler("getBalance");
+    const balance = extractSmsBowerBalance(payload);
+    if (balance === undefined) {
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+      throw new Error(`无法解析余额: ${String(text || "").slice(0, 160)}`);
+    }
+    return {...base, ok: true, balance};
+  } catch (error) {
+    return {...base, ok: false, error: error instanceof Error ? error.message : String(error)};
+  }
+}
+
+function smsBowerLocalSpendSummary(): {localSpend: number; rentedCount: number; closedCount: number} {
+  const roots = new Map<string, EmailRecord>();
+  for (const email of emails) {
+    if (!email.smsBowerMailId) continue;
+    if (!roots.has(email.smsBowerMailId)) roots.set(email.smsBowerMailId, email);
+  }
+  let localSpend = 0;
+  let closedCount = 0;
+  for (const email of roots.values()) {
+    if (Number.isFinite(email.smsBowerMailCost)) localSpend += Number(email.smsBowerMailCost);
+    if (email.smsBowerMailClosedAt) closedCount += 1;
+  }
+  return {
+    localSpend: Number(localSpend.toFixed(6)),
+    rentedCount: roots.size,
+    closedCount,
+  };
+}
+
+async function rentSmsBowerMail(): Promise<{id: string; email: string; cost?: number}> {
+  const serviceCode = smsBowerMailServiceCode(appConfig.smsBowerMailService);
+  const params: Record<string, string | number | undefined> = {
+    service: serviceCode,
+    domain: appConfig.smsBowerMailDomain,
+  };
+  if (appConfig.smsBowerMailMaxPrice) {
+    params.maxPrice = appConfig.smsBowerMailMaxPrice;
+    params.max_price = appConfig.smsBowerMailMaxPrice;
+  }
+  const payload = await requestSmsBowerMail("getActivation", params);
+  return {...parseSmsBowerActivation(payload), cost: extractSmsBowerCost(payload)};
+}
+
+function gmailAlias(rootEmail: string): string {
+  const [local, domain] = rootEmail.split("@");
+  const suffix = Math.random().toString(36).slice(2, 8);
+  return `${local}+${suffix}@${domain}`;
+}
+
+async function createSmsBowerMailRecords(count: number): Promise<EmailRecord[]> {
+  const created: EmailRecord[] = [];
+  const childrenPerRoot = appConfig.smsBowerGmailFissionEnabled ? Math.max(0, appConfig.smsBowerGmailFissionCount) : 0;
+  while (created.length < count) {
+    const rented = await rentSmsBowerMail();
+    const root = rented.email.toLowerCase();
+    const record: EmailRecord = {
+      id: `smsbower_${Date.now()}_${randomUUID().slice(0, 8)}`,
+      email: root,
+      otpMode: "smsbower-mail",
+      password: appConfig.defaultPassword,
+      mailboxUrl: "",
+      raw: `smsbower-mail:${rented.id}:${root}`,
+      status: "free",
+      importedAt: nowIso(),
+      updatedAt: nowIso(),
+      smsBowerMailId: rented.id,
+      smsBowerMailRoot: root,
+      smsBowerMailCost: rented.cost,
+      smsBowerFissionChildrenRemaining: childrenPerRoot,
+    };
+    emails.push(record);
+    created.push(record);
+  }
+  await persistEmails();
+  return created;
+}
+
+function parseSetCookieHeader(headers: {get(name: string): string | null; getSetCookie?: () => string[]}): string {
+  const getSetCookie = (headers as unknown as {getSetCookie?: () => string[]}).getSetCookie;
+  const values = typeof getSetCookie === "function"
+    ? getSetCookie.call(headers)
+    : String(headers.get("set-cookie") || "").split(/,(?=[^;,]+=)/);
+  return values
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item) => item.split(";")[0])
+    .filter(Boolean)
+    .join("; ");
+}
+
+function readCookieValue(cookie: string, name: string): string {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
+  return match ? decodeURIComponent(match[1]) : "";
+}
+
+function emailnatorHeaders(record: Pick<EmailRecord, "emailnatorSessionCookie" | "emailnatorXsrfToken" | "emailnatorBaseUrl">, refererPath = "/"): Record<string, string> {
+  const baseUrl = normalizeEmailnatorBaseUrl(record.emailnatorBaseUrl || appConfig.emailnatorBaseUrl);
+  return {
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Content-Type": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+    "X-Requested-With": "XMLHttpRequest",
+    "X-XSRF-TOKEN": String(record.emailnatorXsrfToken || ""),
+    Origin: baseUrl,
+    Referer: `${baseUrl}${refererPath}`,
+    "Sec-CH-UA": "\"Google Chrome\";v=\"149\", \"Chromium\";v=\"149\", \"Not)A;Brand\";v=\"24\"",
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": "\"Windows\"",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-GPC": "1",
+    Priority: "u=1, i",
+    Cookie: String(record.emailnatorSessionCookie || ""),
+  };
+}
+
+async function createEmailnatorSession(): Promise<{baseUrl: string; cookie: string; xsrfToken: string}> {
+  const baseUrl = normalizeEmailnatorBaseUrl(appConfig.emailnatorBaseUrl);
+  const response = await undiciFetch(`${baseUrl}/`, {
+    ...buildDownloadFetchOptions(),
+    headers: {
+      Accept: "text/html,application/xhtml+xml",
+      "Accept-Language": "zh-CN,zh;q=0.9",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+    },
+  });
+  const body = await response.text().catch(() => "");
+  if (!response.ok) throw new Error(`Emailnator 首页请求失败: HTTP ${response.status}: ${body.slice(0, 200)}`);
+  const cookie = parseSetCookieHeader(response.headers);
+  const xsrfToken = readCookieValue(cookie, "XSRF-TOKEN");
+  if (!cookie || !xsrfToken) throw new Error("Emailnator 未返回 session/XSRF cookie，可能被 WAF 拦截");
+  return {baseUrl, cookie, xsrfToken};
+}
+
+async function requestEmailnatorJson<T>(
+  session: {baseUrl: string; cookie: string; xsrfToken: string},
+  pathname: string,
+  body: unknown,
+  refererPath = "/",
+): Promise<T> {
+  const response = await undiciFetch(`${session.baseUrl}${pathname}`, {
+    method: "POST",
+    ...buildDownloadFetchOptions(),
+    headers: emailnatorHeaders({
+      emailnatorBaseUrl: session.baseUrl,
+      emailnatorSessionCookie: session.cookie,
+      emailnatorXsrfToken: session.xsrfToken,
+    }, refererPath),
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`Emailnator ${pathname} HTTP ${response.status}: ${text.slice(0, 300)}`);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as T;
+  }
+}
+
+async function rentEmailnatorMail(): Promise<{email: string; cookie: string; xsrfToken: string; baseUrl: string; baselineMessageIds: string[]}> {
+  const session = await createEmailnatorSession();
+  const payload = await requestEmailnatorJson<Record<string, unknown>>(
+    session,
+    "/generate-email",
+    {email: [normalizeEmailnatorEmailType(appConfig.emailnatorEmailType)]},
+  );
+  const items = Array.isArray(payload?.email) ? payload.email.map((item) => String(item).trim()).filter(Boolean) : [];
+  const email = items.find((item) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item)) || "";
+  if (!email) throw new Error(`Emailnator 生成邮箱返回格式异常: ${JSON.stringify(payload).slice(0, 300)}`);
+  const normalizedEmail = email.toLowerCase();
+  let baselineMessageIds: string[] = [];
+  try {
+    const baselinePayload = await requestEmailnatorJson<unknown>(
+      session,
+      "/message-list",
+      {email: normalizedEmail},
+      `/mailbox/#${encodeURIComponent(normalizedEmail)}`,
+    );
+    baselineMessageIds = extractEmailnatorMessageItems(baselinePayload).map((item) => item.messageID);
+  } catch {
+    baselineMessageIds = [];
+  }
+  return {
+    email: normalizedEmail,
+    cookie: session.cookie,
+    xsrfToken: session.xsrfToken,
+    baseUrl: session.baseUrl,
+    baselineMessageIds,
+  };
+}
+
+async function createEmailnatorMailRecords(count: number): Promise<EmailRecord[]> {
+  const created: EmailRecord[] = [];
+  while (created.length < count) {
+    const rented = await rentEmailnatorMail();
+    const record: EmailRecord = {
+      id: `emailnator_${Date.now()}_${randomUUID().slice(0, 8)}`,
+      email: rented.email,
+      otpMode: "emailnator",
+      password: appConfig.defaultPassword,
+      mailboxUrl: "",
+      raw: `emailnator:${rented.email}`,
+      status: "free",
+      importedAt: nowIso(),
+      updatedAt: nowIso(),
+      emailnatorSessionCookie: rented.cookie,
+      emailnatorXsrfToken: rented.xsrfToken,
+      emailnatorBaseUrl: rented.baseUrl,
+      emailnatorUsedCodes: [],
+      emailnatorUsedMessageIds: [],
+      emailnatorBaselineMessageIds: rented.baselineMessageIds,
+    };
+    emails.push(record);
+    created.push(record);
+  }
+  await persistEmails();
+  return created;
+}
+
+async function refreshEmailnatorSession(email: EmailRecord): Promise<void> {
+  const session = await createEmailnatorSession();
+  email.emailnatorBaseUrl = session.baseUrl;
+  email.emailnatorSessionCookie = session.cookie;
+  email.emailnatorXsrfToken = session.xsrfToken;
+  email.updatedAt = nowIso();
+  await persistEmails();
+}
+
+async function requestEmailnatorForEmail<T>(email: EmailRecord, body: unknown): Promise<T> {
+  if (!email.emailnatorSessionCookie || !email.emailnatorXsrfToken) {
+    await refreshEmailnatorSession(email);
+  }
+  const session = {
+    baseUrl: normalizeEmailnatorBaseUrl(email.emailnatorBaseUrl || appConfig.emailnatorBaseUrl),
+    cookie: String(email.emailnatorSessionCookie || ""),
+    xsrfToken: String(email.emailnatorXsrfToken || ""),
+  };
+  try {
+    return await requestEmailnatorJson<T>(session, "/message-list", body, `/mailbox/#${encodeURIComponent(email.email)}`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/419|401|403|csrf|xsrf|token|session/i.test(message)) throw error;
+    await refreshEmailnatorSession(email);
+    return requestEmailnatorJson<T>({
+      baseUrl: normalizeEmailnatorBaseUrl(email.emailnatorBaseUrl || appConfig.emailnatorBaseUrl),
+      cookie: String(email.emailnatorSessionCookie || ""),
+      xsrfToken: String(email.emailnatorXsrfToken || ""),
+    }, "/message-list", body, `/mailbox/#${encodeURIComponent(email.email)}`);
+  }
+}
+
+function extractEmailnatorMessageItems(payload: unknown): Array<{messageID: string; from: string; subject: string; time: string}> {
+  const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : {};
+  const items = Array.isArray(record.messageData) ? record.messageData : Array.isArray(payload) ? payload : [];
+  return items
+    .filter((item) => item && typeof item === "object")
+    .map((item) => item as Record<string, unknown>)
+    .map((item) => ({
+      messageID: asString(item.messageID || item.messageId || item.id),
+      from: asString(item.from || item.sender),
+      subject: asString(item.subject || item.title),
+      time: asString(item.time || item.date),
+    }))
+    .filter((item) => item.messageID);
+}
+
+async function waitForEmailnatorCode(email: EmailRecord, task: K12Task, label: string): Promise<string> {
+  const waitStartedAt = Date.now();
+  task.waitingOtp = true;
+  task.waitingOtpLabel = label;
+  task.waitingOtpEmail = email.email;
+  task.waitingOtpSince = new Date(waitStartedAt).toISOString();
+  appendLog(task, "info", `等待 Emailnator ${label} 验证码: ${email.email}`);
+  await persistTasks();
+  let last = "";
+  try {
+    for (let attempt = 1; attempt <= 60; attempt += 1) {
+      assertNotCanceled(task);
+      const listPayload = await requestEmailnatorForEmail<unknown>(email, {email: email.email});
+      assertNotCanceled(task);
+      const items = extractEmailnatorMessageItems(listPayload)
+        .filter((item) => !(email.emailnatorUsedMessageIds || []).includes(item.messageID))
+        .filter((item) => !(email.emailnatorBaselineMessageIds || []).includes(item.messageID));
+      const likelyItems = items.filter(isLikelyEmailnatorOpenAIMessage);
+      for (const item of likelyItems) {
+        assertNotCanceled(task);
+        let detail: unknown;
+        try {
+          detail = await requestEmailnatorForEmail<unknown>(email, {email: email.email, messageID: item.messageID});
+        } catch (error) {
+          last = `message ${item.messageID} detail failed: ${error instanceof Error ? error.message : String(error)}`;
+          continue;
+        }
+        assertNotCanceled(task);
+        const detailText = typeof detail === "string" ? detail : JSON.stringify(detail);
+        const code = extractVerificationCodeFromText(`${item.from}\n${item.subject}\n${detailText}`);
+        if (!code) {
+          last = `message ${item.messageID} no code: ${item.subject}`;
+          continue;
+        }
+        if ((email.emailnatorUsedCodes || []).includes(code)) {
+          last = `Emailnator 返回已使用验证码 ${code}`;
+          continue;
+        }
+        email.emailnatorUsedCodes = Array.from(new Set([...(email.emailnatorUsedCodes || []), code])).slice(-20);
+        email.emailnatorUsedMessageIds = Array.from(new Set([...(email.emailnatorUsedMessageIds || []), item.messageID])).slice(-50);
+        email.updatedAt = nowIso();
+        await persistEmails();
+        appendLog(task, "ok", `Emailnator ${label} 验证码已获取: subject=${item.subject || "-"} message=${item.messageID} code=${maskOtpCode(code)}`);
+        return code;
+      }
+      if (attempt === 1 || attempt % 10 === 0) {
+        appendLog(task, "info", `Emailnator ${label} 验证码暂未收到，继续等待 (${attempt}/60)，候选邮件 ${likelyItems.length}/${items.length}`);
+      }
+      last ||= `candidate/openai=${likelyItems.length}/${items.length}`;
+      await sleepForTask(task, 3000);
+    }
+    throw new Error(`Emailnator 邮箱中未找到验证码: ${email.email}; last=${last}`);
+  } finally {
+    task.waitingOtp = false;
+    task.waitingOtpLabel = undefined;
+    task.waitingOtpEmail = undefined;
+    task.waitingOtpSince = undefined;
+  }
+}
+
+function createSmsBowerFissionChild(parent: EmailRecord): EmailRecord {
+  const root = (parent.smsBowerMailRoot || rootMailboxIdentity(parent)).toLowerCase();
+  const existing = new Set(emails.map((item) => item.email.toLowerCase()));
+  let address = "";
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const candidate = gmailAlias(root).toLowerCase();
+    if (!existing.has(candidate)) {
+      address = candidate;
+      break;
+    }
+  }
+  if (!address) throw new Error(`SMSBower Gmail 裂变失败：无法生成唯一子邮箱 ${root}`);
+  const record: EmailRecord = {
+    id: `smsbower_${Date.now()}_${randomUUID().slice(0, 8)}`,
+    email: address,
+    parentEmail: root,
+    otpMode: "smsbower-mail",
+    password: parent.password || appConfig.defaultPassword,
+    mailboxUrl: "",
+    raw: `smsbower-mail:${parent.smsBowerMailId}:${address}`,
+    status: "free",
+    importedAt: nowIso(),
+    updatedAt: nowIso(),
+    smsBowerMailId: parent.smsBowerMailId,
+    smsBowerMailRoot: root,
+    smsBowerMailCost: parent.smsBowerMailCost,
+    smsBowerFissionParentEmailId: parent.id,
+  };
+  emails.push(record);
+  return record;
+}
+
+async function waitForSmsBowerMailCode(email: EmailRecord, task: K12Task, label: string): Promise<string> {
+  const id = asString(email.smsBowerMailId);
+  if (!id) throw new Error(`SMSBower 邮箱缺少 activation id: ${email.email}`);
+  const waitStartedAt = Date.now();
+  task.waitingOtp = true;
+  task.waitingOtpLabel = label;
+  task.waitingOtpEmail = email.email;
+  task.waitingOtpSince = new Date(waitStartedAt).toISOString();
+  appendLog(task, "info", `等待 SMSBower ${label} 验证码: ${email.email} activation=${id}`);
+  await persistTasks();
+  let last = "";
+  try {
+    for (let attempt = 1; attempt <= 60; attempt += 1) {
+      assertNotCanceled(task);
+      let payload: unknown;
+      try {
+        payload = await requestSmsBowerMail("getCode", {mailId: id});
+      } catch (error) {
+        assertNotCanceled(task);
+        const message = error instanceof Error ? error.message : String(error);
+        if (isSmsBowerCodePendingMessage(message)) {
+          last = message;
+          if (attempt === 1 || attempt % 10 === 0) {
+            appendLog(task, "info", `SMSBower ${label} 验证码暂未收到，继续等待 (${attempt}/60)`);
+          }
+          await sleepForTask(task, 3000);
+          continue;
+        }
+        throw error;
+      }
+      assertNotCanceled(task);
+      const code = extractVerificationCode(payload);
+      if (code) {
+        const arrivalMs = extractSmsBowerCodeArrivalMs(payload);
+        if (arrivalMs !== undefined && arrivalMs + 1000 < waitStartedAt) {
+          last = `SMSBower 返回旧邮件验证码 ${code}，抵达时间 ${new Date(arrivalMs).toISOString()}`;
+          if (attempt === 1 || attempt % 10 === 0) {
+            appendLog(task, "info", `SMSBower ${label} 返回旧邮件，继续等待新验证码 (${attempt}/60)`);
+          }
+          await sleepForTask(task, 3000);
+          continue;
+        }
+        const related = emails.filter((item) => item.smsBowerMailId === id);
+        for (const item of related) {
+          item.smsBowerMailUsedCodes = Array.from(new Set([...(item.smsBowerMailUsedCodes || []), code])).slice(-20);
+          item.updatedAt = nowIso();
+        }
+        await persistEmails();
+        appendLog(task, "ok", `SMSBower ${label} 验证码已获取${arrivalMs !== undefined ? `，抵达时间 ${new Date(arrivalMs).toISOString()}` : ""}`);
+        return code;
+      }
+      last = typeof payload === "string" ? payload : JSON.stringify(payload).slice(0, 180);
+      await sleepForTask(task, 3000);
+    }
+    throw new Error(`SMSBower 邮箱中未找到验证码: ${email.email}; last=${last}`);
+  } finally {
+    task.waitingOtp = false;
+    task.waitingOtpLabel = undefined;
+    task.waitingOtpEmail = undefined;
+    task.waitingOtpSince = undefined;
+  }
+}
+
+function isSmsBowerCodePendingMessage(message: string): boolean {
+  return /code has not been received|try again later|no code|code not received|not received yet|验证码.*未|暂未收到/i.test(message);
+}
+
+async function setSmsBowerMailStatus(email: EmailRecord, status: number): Promise<void> {
+  const id = asString(email.smsBowerMailId);
+  if (!id || email.smsBowerMailClosedAt) return;
+  await requestSmsBowerMail("setStatus", {id, mailId: id, status});
+  email.smsBowerMailClosedAt = nowIso();
+  email.smsBowerMailCloseStatus = status;
+  email.updatedAt = nowIso();
+}
+
+async function requestSmsBowerNextMailCode(email: EmailRecord, task?: K12Task, reason = "请求等待下一个验证码"): Promise<void> {
+  const id = asString(email.smsBowerMailId);
+  if (!id || email.smsBowerMailClosedAt) return;
+  await requestSmsBowerMail("setStatus", {id, mailId: id, status: 5});
+  email.updatedAt = nowIso();
+  if (task) appendLog(task, "info", `SMSBower ${reason}: activation=${id}`);
+}
+
+async function finalizeSmsBowerMailIfDone(email: EmailRecord): Promise<void> {
+  if (email.otpMode !== "smsbower-mail" || !email.smsBowerMailId) return;
+  const related = emails.filter((item) => item.smsBowerMailId === email.smsBowerMailId);
+  const active = related.some((item) => hasActiveTask(item.id));
+  if (active) return;
+  const hasFailed = related.some((item) => item.status === "failed" || item.status === "banned");
+  await setSmsBowerMailStatus(email, hasFailed ? 2 : 3);
+  for (const item of related) {
+    item.smsBowerMailClosedAt = email.smsBowerMailClosedAt;
+    item.smsBowerMailCloseStatus = email.smsBowerMailCloseStatus;
+    item.updatedAt = nowIso();
+  }
+  await persistEmails();
+}
+
+async function enqueueNextSmsBowerFissionTask(parent: EmailRecord, task: K12Task): Promise<K12Task | undefined> {
+  if (
+    parent.otpMode !== "smsbower-mail"
+    || !parent.smsBowerMailId
+    || task.status !== "success"
+    || (task.smsBowerFissionRemainingAfterThis || 0) <= 0
+  ) {
+    return undefined;
+  }
+  const remaining = Math.max(0, task.smsBowerFissionRemainingAfterThis || 0);
+  await requestSmsBowerNextMailCode(parent, task, "母邮箱成功，已请求等待下一个验证码");
+  const child = createSmsBowerFissionChild(parent);
+  const childTask = enqueueK12Task(child, {
+    route: task.route,
+    workspaceIds: task.workspaceIds,
+    workspaceBatchId: task.workspaceBatchId,
+    workspaceBatchIndex: task.workspaceBatchIndex,
+    workspaceBatchTotal: task.workspaceBatchTotal,
+    runWorkspaceJoin: task.runWorkspaceJoin,
+    runSub2Api: task.runSub2Api,
+    sub2apiNoRtMode: task.sub2apiNoRtMode === true,
+    sub2apiGroupName: task.sub2apiGroupName,
+    fissionRemainingAfterThis: remaining - 1,
+  });
+  parent.smsBowerFissionChildrenRemaining = remaining - 1;
+  parent.smsBowerFissionChildrenCreatedAt = nowIso();
+  parent.updatedAt = nowIso();
+  appendLog(task, "ok", `母邮箱成功，已创建裂变子任务: ${child.email}，剩余 ${remaining - 1}`);
+  appendLog(childTask, "info", `由母邮箱 ${parent.email} 成功后创建，复用 SMSBower activation=${parent.smsBowerMailId}`);
+  await Promise.all([persistTasks(), persistEmails()]);
+  return childTask;
+}
+
+function publicEmail(record: EmailRecord): Record<string, unknown> {
+  return {
+    id: record.id,
+    email: record.email,
+    parentEmail: record.parentEmail,
+    otpMode: record.otpMode || "auto",
+    passwordPresent: Boolean(record.password),
+    passwordMasked: maskSecret(record.password, 3, 3),
+    mailboxUrlMasked: record.otpMode === "manual"
+      ? "手动接码"
+      : record.otpMode === "smsbower-mail"
+        ? "SMSBower Gmail"
+        : record.otpMode === "emailnator"
+          ? "Emailnator Gmail"
+          : maskMailboxUrl(record.mailboxUrl),
+    status: record.status,
+    importedAt: record.importedAt,
+    updatedAt: record.updatedAt,
+    lastTaskId: record.lastTaskId,
+    lastError: record.lastError,
+    lastAccessTokenHash: record.lastAccessTokenHash ? record.lastAccessTokenHash.slice(0, 12) : "",
+    loginBaseWorkspaceId: record.loginBaseWorkspaceId ? record.loginBaseWorkspaceId.slice(0, 8) : "",
+    loginBaseWorkspaceUpdatedAt: record.loginBaseWorkspaceUpdatedAt,
+    visibleWorkspaceIds: (record.visibleWorkspaceIds || []).map((item) => item.slice(0, 8)),
+    visibleWorkspaceIdsUpdatedAt: record.visibleWorkspaceIdsUpdatedAt,
+    invalidAuthWorkspaceIdsCount: record.invalidAuthWorkspaceIds?.length || 0,
+    sub2apiAccount: record.sub2apiAccount,
+    smsBowerMailId: record.smsBowerMailId,
+    smsBowerMailRoot: record.smsBowerMailRoot,
+    smsBowerMailCost: record.smsBowerMailCost,
+    smsBowerMailClosedAt: record.smsBowerMailClosedAt,
+    smsBowerMailCloseStatus: record.smsBowerMailCloseStatus,
+    smsBowerFissionChildrenRemaining: record.smsBowerFissionChildrenRemaining,
+    smsBowerFissionParentEmailId: record.smsBowerFissionParentEmailId,
+    emailnatorBaseUrl: record.emailnatorBaseUrl,
+  };
+}
+
+function maskMailboxUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/token|password|secret|key|client|code|activation|mail_id|mailId/i.test(key)) {
+        url.searchParams.set(key, maskSecret(url.searchParams.get(key) || "", 8, 6));
+      }
+    }
+    return url.toString();
+  } catch {
+    return maskSecret(value, 36, 18);
+  }
+}
+
+function appendLog(task: K12Task, level: LogLevel, message: string): void {
+  task.logs.push({at: nowIso(), level, message});
+  if (task.logs.length > 500) task.logs.splice(0, task.logs.length - 500);
+  task.updatedAt = nowIso();
+  void persistTasks();
+}
+
+function mailboxProviderInfo(mailboxUrl: string): {provider: string; apiMode: string; zephyrSwitchedToCheckMail: boolean} {
+  try {
+    const url = new URL(mailboxUrl);
+    if (url.hostname.toLowerCase() !== ZEPHYR_MAIL_HOST) {
+      return {provider: "generic", apiMode: "direct-url", zephyrSwitchedToCheckMail: false};
+    }
+    if (url.pathname === "/api/check-mail") {
+      return {provider: "zephyr", apiMode: "check-mail", zephyrSwitchedToCheckMail: false};
+    }
+    const hasActivationCode = Boolean(url.searchParams.get("code") || url.searchParams.get("activation_code"));
+    const hasMailId = Boolean(url.searchParams.get("mail_id") || url.searchParams.get("mailId"));
+    return {
+      provider: "zephyr",
+      apiMode: hasActivationCode && hasMailId ? "check-mail" : "ui-url",
+      zephyrSwitchedToCheckMail: hasActivationCode && hasMailId,
+    };
+  } catch {
+    return {provider: "generic", apiMode: "direct-url", zephyrSwitchedToCheckMail: false};
+  }
+}
+
+async function warnIfSourceNewerThanServerStart(task: K12Task): Promise<void> {
+  const sourcePaths = [
+    __filename,
+    path.join(rootDir, "codex_register", "src", "mailbox-url.ts"),
+  ];
+  const staleSources: string[] = [];
+  for (const sourcePath of sourcePaths) {
+    try {
+      const info = await stat(sourcePath);
+      if (info.mtimeMs > SERVER_STARTED_AT_MS + SERVER_SOURCE_STALE_GRACE_MS) {
+        staleSources.push(path.relative(rootDir, sourcePath));
+      }
+    } catch {
+      // Missing source files are not expected in normal tsx runs, but should not block tasks.
+    }
+  }
+  if (!staleSources.length) return;
+  appendLog(
+    task,
+    "warn",
+    `检测到源码晚于当前 server 进程启动时间，请重启服务以加载最新修复: ${staleSources.join(", ")}`,
+  );
+}
+
+async function waitForManualEmailOtp(task: K12Task, email: EmailRecord, label: string): Promise<string> {
+  const existing = manualOtpWaiters.get(task.id);
+  if (existing) {
+    existing.reject(new Error("新的验证码请求已覆盖旧请求"));
+    manualOtpWaiters.delete(task.id);
+  }
+
+  task.waitingOtp = true;
+  task.waitingOtpLabel = label;
+  task.waitingOtpEmail = email.email;
+  task.waitingOtpSince = nowIso();
+  appendLog(task, "warn", `等待手动输入 ${label} 验证码: ${email.email}`);
+  await persistTasks();
+
+  return new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      manualOtpWaiters.delete(task.id);
+      task.waitingOtp = false;
+      task.waitingOtpLabel = undefined;
+      task.waitingOtpEmail = undefined;
+      task.waitingOtpSince = undefined;
+      appendLog(task, "error", `${label} 验证码等待超时`);
+      void persistTasks();
+      reject(new Error(`${label} 验证码等待超时`));
+    }, MANUAL_OTP_TIMEOUT_MS);
+
+    manualOtpWaiters.set(task.id, {
+      expiresAt: Date.now() + MANUAL_OTP_TIMEOUT_MS,
+      resolve: (code: string) => {
+        clearTimeout(timer);
+        task.waitingOtp = false;
+        task.waitingOtpLabel = undefined;
+        task.waitingOtpEmail = undefined;
+        task.waitingOtpSince = undefined;
+        appendLog(task, "ok", `${label} 验证码已提交`);
+        void persistTasks();
+        resolve(code);
+      },
+      reject: (error: Error) => {
+        clearTimeout(timer);
+        task.waitingOtp = false;
+        task.waitingOtpLabel = undefined;
+        task.waitingOtpEmail = undefined;
+        task.waitingOtpSince = undefined;
+        appendLog(task, "error", error.message);
+        void persistTasks();
+        reject(error);
+      },
+    });
+  });
+}
+
+function submitManualEmailOtp(taskId: string, code: string): {ok: boolean; message: string} {
+  const normalized = code.trim();
+  if (!/^\d{6}$/.test(normalized)) {
+    throw new Error("验证码必须是 6 位数字");
+  }
+  const waiter = manualOtpWaiters.get(taskId);
+  const task = tasks.find((item) => item.id === taskId);
+  if (!waiter || !task?.waitingOtp) {
+    throw new Error("当前任务没有等待手动验证码");
+  }
+  manualOtpWaiters.delete(taskId);
+  waiter.resolve(normalized);
+  return {ok: true, message: "验证码已提交"};
+}
+
+function cancelManualEmailOtp(taskId: string, reason: string): void {
+  const waiter = manualOtpWaiters.get(taskId);
+  if (!waiter) return;
+  manualOtpWaiters.delete(taskId);
+  waiter.reject(new Error(reason));
+}
+
+async function persistEmails(): Promise<void> {
+  await writeJson(emailsFile, emails);
+}
+
+async function persistTasks(): Promise<void> {
+  await writeJson(tasksFile, tasks);
+}
+
+async function persistSub2ApiRefillHistory(): Promise<void> {
+  await writeJson(sub2apiRefillHistoryFile, sub2apiRefillHistory.slice(0, 200));
+}
+
+function hasRunningOrQueuedTasks(items = tasks): boolean {
+  return items.some((task) => task.status === "queued" || task.status === "running");
+}
+
+function normalizeImportedEmail(value: unknown): EmailRecord | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const email = asString(record.email);
+  if (!email) return null;
+  const statusText = asString(record.status);
+  const allowedStatuses = new Set<EmailStatus>(["free", "running", "success", "failed", "banned"]);
+  const status = allowedStatuses.has(statusText as EmailStatus) ? statusText as EmailStatus : "free";
+  const rawOtpMode = asString(record.otpMode);
+  const otpMode = rawOtpMode === "manual"
+    ? "manual"
+    : rawOtpMode === "smsbower-mail"
+      ? "smsbower-mail"
+      : rawOtpMode === "emailnator"
+        ? "emailnator"
+        : "auto";
+  return {
+    id: asString(record.id) || stableId(email),
+    email,
+    parentEmail: asString(record.parentEmail) || undefined,
+    otpMode,
+    password: String(record.password || ""),
+    mailboxUrl: String(record.mailboxUrl || ""),
+    clientId: asString(record.clientId) || undefined,
+    refreshToken: asString(record.refreshToken) || undefined,
+    raw: String(record.raw || email),
+    status,
+    importedAt: asString(record.importedAt) || nowIso(),
+    updatedAt: asString(record.updatedAt) || nowIso(),
+    lastTaskId: asString(record.lastTaskId) || undefined,
+    lastError: asString(record.lastError) || undefined,
+    lastAccessTokenHash: asString(record.lastAccessTokenHash) || undefined,
+    loginBaseWorkspaceId: normalizeWorkspaceId(record.loginBaseWorkspaceId) || undefined,
+    loginBaseWorkspaceUpdatedAt: asString(record.loginBaseWorkspaceUpdatedAt) || undefined,
+    visibleWorkspaceIds: normalizeWorkspaceIdList(record.visibleWorkspaceIds).slice(0, 200),
+    visibleWorkspaceIdsUpdatedAt: asString(record.visibleWorkspaceIdsUpdatedAt) || undefined,
+    invalidAuthWorkspaceIds: normalizeWorkspaceIdList(record.invalidAuthWorkspaceIds).slice(-MAX_INVALID_AUTH_WORKSPACE_IDS),
+    sub2apiAccount: asString(record.sub2apiAccount) || undefined,
+    smsBowerMailId: asString(record.smsBowerMailId) || undefined,
+    smsBowerMailRoot: asString(record.smsBowerMailRoot) || undefined,
+    smsBowerMailCost: record.smsBowerMailCost === undefined ? undefined : finiteNumber(record.smsBowerMailCost),
+    smsBowerMailClosedAt: asString(record.smsBowerMailClosedAt) || undefined,
+    smsBowerMailCloseStatus: record.smsBowerMailCloseStatus === undefined ? undefined : asNumber(record.smsBowerMailCloseStatus, 0),
+    smsBowerFissionChildrenRemaining: record.smsBowerFissionChildrenRemaining === undefined ? undefined : asNumber(record.smsBowerFissionChildrenRemaining, 0),
+    smsBowerFissionChildrenCreatedAt: asString(record.smsBowerFissionChildrenCreatedAt) || undefined,
+    smsBowerFissionParentEmailId: asString(record.smsBowerFissionParentEmailId) || undefined,
+    smsBowerMailUsedCodes: Array.isArray(record.smsBowerMailUsedCodes) ? record.smsBowerMailUsedCodes.map((item) => String(item)).filter(Boolean).slice(-20) : undefined,
+    emailnatorSessionCookie: asString(record.emailnatorSessionCookie) || undefined,
+    emailnatorXsrfToken: asString(record.emailnatorXsrfToken) || undefined,
+    emailnatorBaseUrl: asString(record.emailnatorBaseUrl) || undefined,
+    emailnatorUsedCodes: Array.isArray(record.emailnatorUsedCodes) ? record.emailnatorUsedCodes.map((item) => String(item)).filter(Boolean).slice(-20) : undefined,
+    emailnatorUsedMessageIds: Array.isArray(record.emailnatorUsedMessageIds) ? record.emailnatorUsedMessageIds.map((item) => String(item)).filter(Boolean).slice(-50) : undefined,
+    emailnatorBaselineMessageIds: Array.isArray(record.emailnatorBaselineMessageIds) ? record.emailnatorBaselineMessageIds.map((item) => String(item)).filter(Boolean).slice(-100) : undefined,
+  };
+}
+
+function normalizeImportedTask(value: unknown): K12Task | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const id = asString(record.id);
+  const emailId = asString(record.emailId);
+  const email = asString(record.email);
+  if (!id || !emailId || !email) return null;
+  const statusText = asString(record.status);
+  const allowedStatuses = new Set<TaskStatus>(["queued", "running", "success", "failed", "canceled"]);
+  const route = record.route === "accept" ? "accept" : "request";
+  const kind = record.kind === "at-repair" ? "at-repair" : "k12";
+  const logs = Array.isArray(record.logs)
+    ? record.logs
+      .filter((item) => item && typeof item === "object")
+      .map((item) => item as Record<string, unknown>)
+      .map((item) => ({
+        at: asString(item.at) || nowIso(),
+        level: (["info", "ok", "warn", "error"].includes(asString(item.level)) ? asString(item.level) : "info") as LogLevel,
+        message: String(item.message || ""),
+      }))
+    : [];
+  const workspaceResults = Array.isArray(record.workspaceResults)
+    ? record.workspaceResults
+      .filter((item) => item && typeof item === "object")
+      .map((item) => item as Record<string, unknown>)
+      .map((item) => ({
+        workspaceId: asString(item.workspaceId),
+        route: (item.route === "accept" ? "accept" : "request") as K12Route,
+        ok: asBoolean(item.ok, false),
+        status: asNumber(item.status, 0),
+        body: String(item.body || ""),
+        attempt: asNumber(item.attempt, 0),
+      }))
+    : [];
+  const liveness = asString(record.accessTokenLiveness);
+  const allowedLiveness = new Set(["unknown", "alive", "inactive", "banned", "error"]);
+  return {
+    id,
+    kind,
+    emailId,
+    email,
+    status: allowedStatuses.has(statusText as TaskStatus) ? statusText as TaskStatus : "failed",
+    route,
+    workspaceIds: parseStringList(record.workspaceIds),
+    workspaceBatchId: asString(record.workspaceBatchId) || undefined,
+    workspaceBatchIndex: record.workspaceBatchIndex === undefined ? undefined : asNumber(record.workspaceBatchIndex, 0, 0),
+    workspaceBatchTotal: record.workspaceBatchTotal === undefined ? undefined : asNumber(record.workspaceBatchTotal, 0, 0),
+    runAfter: asString(record.runAfter) || undefined,
+    autoRetryCount: record.autoRetryCount === undefined ? undefined : asNumber(record.autoRetryCount, 0, 0),
+    runWorkspaceJoin: asBoolean(record.runWorkspaceJoin, true),
+    runSub2Api: asBoolean(record.runSub2Api, true),
+    sub2apiNoRtMode: asBoolean(record.sub2apiNoRtMode, false),
+    sub2apiGroupName: asString(record.sub2apiGroupName, appConfig.sub2apiGroupName) || "k12",
+    createdAt: asString(record.createdAt) || nowIso(),
+    updatedAt: asString(record.updatedAt) || nowIso(),
+    startedAt: asString(record.startedAt) || undefined,
+    finishedAt: asString(record.finishedAt) || undefined,
+    cancelRequested: asBoolean(record.cancelRequested, false) || undefined,
+    error: asString(record.error) || undefined,
+    openaiProxyUrl: asString(record.openaiProxyUrl) || undefined,
+    openaiProxySlot: record.openaiProxySlot === undefined ? undefined : asNumber(record.openaiProxySlot, 0, 0, MAX_OPENAI_PROXY_URLS - 1),
+    accessToken: String(record.accessToken || ""),
+    accessTokenHash: asString(record.accessTokenHash) || undefined,
+    accessTokenPreview: asString(record.accessTokenPreview) || undefined,
+    accessTokenEmail: asString(record.accessTokenEmail) || undefined,
+    accessTokenExpiresAt: asString(record.accessTokenExpiresAt) || undefined,
+    accessTokenLiveness: allowedLiveness.has(liveness) ? liveness as K12Task["accessTokenLiveness"] : undefined,
+    accessTokenLivenessStatus: record.accessTokenLivenessStatus === undefined ? undefined : asNumber(record.accessTokenLivenessStatus, 0),
+    accessTokenLivenessMessage: asString(record.accessTokenLivenessMessage) || undefined,
+    accessTokenLivenessCheckedAt: asString(record.accessTokenLivenessCheckedAt) || undefined,
+    workspaceResults,
+    sub2apiAccount: asString(record.sub2apiAccount) || undefined,
+    jsonOutFile: asString(record.jsonOutFile) || undefined,
+    jsonOutFormat: record.jsonOutFormat ? normalizeJsonOutFormat(record.jsonOutFormat) : undefined,
+    logs,
+  };
+}
+
+async function buildDataExport(): Promise<Record<string, unknown>> {
+  return {
+    app: "gpt-k12",
+    version: 1,
+    exportedAt: nowIso(),
+    config: appConfig,
+    emails,
+    tasks,
+    tokenOutFileName: path.basename(appConfig.tokenOut || "pool_tokens.txt"),
+    tokenOut: await readFile(appConfig.tokenOut, "utf8").catch(() => ""),
+    summary: summary(),
+  };
+}
+
+async function backupCurrentDataBeforeImport(): Promise<string> {
+  const backupDir = path.join(dataDir, "backups");
+  await mkdir(backupDir, {recursive: true});
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const backupFile = path.join(backupDir, `before-import-${stamp}.json`);
+  await writeJson(backupFile, await buildDataExport());
+  return backupFile;
+}
+
+async function importDataBundle(bundle: Record<string, unknown>): Promise<{emails: number; tasks: number; tokenOut: boolean; backupFile: string}> {
+  if (hasRunningOrQueuedTasks()) throw new Error("当前还有运行中或队列任务，不能导入数据");
+
+  const importedEmails = Array.isArray(bundle.emails) ? bundle.emails.map(normalizeImportedEmail).filter(Boolean) as EmailRecord[] : [];
+  const importedTasks = Array.isArray(bundle.tasks) ? bundle.tasks.map(normalizeImportedTask).filter(Boolean) as K12Task[] : [];
+  if (hasRunningOrQueuedTasks(importedTasks)) throw new Error("导入包里包含运行中或队列任务，请先清理后再导入");
+
+  const importedConfig = bundle.config && typeof bundle.config === "object"
+    ? normalizeConfig({...appConfig, ...bundle.config as Partial<AppConfig>, tokenOut: appConfig.tokenOut})
+    : appConfig;
+  const backupFile = await backupCurrentDataBeforeImport();
+
+  appConfig = importedConfig;
+  emails = importedEmails;
+  tasks = importedTasks;
+  activeWorkers = 0;
+
+  await Promise.all([
+    saveConfig(appConfig),
+    persistEmails(),
+    persistTasks(),
+  ]);
+
+  const tokenText = typeof bundle.tokenOut === "string" ? bundle.tokenOut : "";
+  if (tokenText) {
+    await mkdir(path.dirname(appConfig.tokenOut), {recursive: true});
+    await writeFile(appConfig.tokenOut, tokenText, "utf8");
+    tokenOutLinesByPath.delete(path.resolve(appConfig.tokenOut));
+  }
+
+  return {emails: emails.length, tasks: tasks.length, tokenOut: Boolean(tokenText), backupFile};
+}
+
+async function importEmails(
+  text: string,
+  config = appConfig,
+  options: {otpMode?: EmailOtpMode} = {},
+): Promise<{added: number; updated: number; skipped: number; invalid: number; inputLines: number; total: number; invalidSamples: string[]}> {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+  let invalid = 0;
+  const invalidSamples: string[] = [];
+  const byEmail = new Map(emails.map((item) => [item.email.toLowerCase(), item]));
+  const seenInBatch = new Set<string>();
+
+  for (const line of lines) {
+    let parsed: ParsedEmailLine | null = null;
+    try {
+      parsed = options.otpMode === "manual" ? parseManualEmailLine(line, config) : parseEmailLine(line, config);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      invalid += 1;
+      if (invalidSamples.length < 5) invalidSamples.push(line.slice(0, 180));
+      continue;
+    }
+
+    const key = parsed.email.toLowerCase();
+    if (seenInBatch.has(key)) {
+      skipped += 1;
+      continue;
+    }
+    seenInBatch.add(key);
+
+    const existing = byEmail.get(key);
+    if (existing) {
+      existing.otpMode = parsed.otpMode || "auto";
+      existing.password = parsed.password;
+      existing.mailboxUrl = parsed.mailboxUrl;
+      existing.clientId = parsed.clientId;
+      existing.refreshToken = parsed.refreshToken;
+      existing.raw = parsed.raw;
+      existing.updatedAt = nowIso();
+      if (existing.status === "free") existing.lastError = "";
+      updated += 1;
+    } else {
+      const record: EmailRecord = {
+        id: stableId(parsed.email),
+        email: parsed.email,
+        otpMode: parsed.otpMode || "auto",
+        password: parsed.password,
+        mailboxUrl: parsed.mailboxUrl,
+        clientId: parsed.clientId,
+        refreshToken: parsed.refreshToken,
+        raw: parsed.raw,
+        status: "free",
+        importedAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      emails.push(record);
+      byEmail.set(key, record);
+      added += 1;
+    }
+  }
+  await persistEmails();
+  return {added, updated, skipped, invalid, inputLines: lines.length, total: emails.length, invalidSamples};
+}
+
+function hasActiveTask(emailId: string): boolean {
+  return tasks.some((task) => task.emailId === emailId && (task.status === "queued" || task.status === "running"));
+}
+
+function removeEmails(ids: string[]): {removed: number; skippedRunning: number; missing: number} {
+  const requested = new Set(ids.filter(Boolean));
+  if (!requested.size) return {removed: 0, skippedRunning: 0, missing: 0};
+
+  let removed = 0;
+  let skippedRunning = 0;
+  let missing = 0;
+  const existingIds = new Set(emails.map((item) => item.id));
+  for (const id of requested) {
+    if (!existingIds.has(id)) missing += 1;
+  }
+
+  emails = emails.filter((email) => {
+    if (!requested.has(email.id)) return true;
+    if (email.status === "running" || hasActiveTask(email.id)) {
+      skippedRunning += 1;
+      return true;
+    }
+    removed += 1;
+    return false;
+  });
+
+  return {removed, skippedRunning, missing};
+}
+
+function rootMailboxIdentity(email: EmailRecord): string {
+  return (email.parentEmail || email.email).toLowerCase();
+}
+
+function rootMailboxIdentityByEmailId(emailId: string): string {
+  const email = emails.find((item) => item.id === emailId);
+  return email ? rootMailboxIdentity(email) : emailId;
+}
+
+function randomAliasSuffix(length = 6): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz";
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    out += alphabet[randomInt(0, alphabet.length)];
+  }
+  return out;
+}
+
+function buildPlusAlias(email: string, suffix: string): string {
+  const [local, domain] = email.split("@");
+  if (!local || !domain) throw new Error(`邮箱格式不正确，不能分裂: ${email}`);
+  const baseLocal = local.split("+")[0];
+  return `${baseLocal}+${suffix}@${domain}`;
+}
+
+function splitEmails(ids: string[], perParent: number): {created: number; skipped: number; items: Array<{parentEmail: string; email: string}>} {
+  const requested = new Set(ids.filter(Boolean));
+  const byEmail = new Set(emails.map((item) => item.email.toLowerCase()));
+  const processedParents = new Set<string>();
+  const createdItems: Array<{parentEmail: string; email: string}> = [];
+  let skipped = 0;
+
+  for (const parent of emails.filter((item) => requested.has(item.id))) {
+    const parentEmail = rootMailboxIdentity(parent);
+    if (processedParents.has(parentEmail)) {
+      skipped += 1;
+      continue;
+    }
+    processedParents.add(parentEmail);
+    if (parent.status === "running" || hasActiveTask(parent.id)) {
+      skipped += 1;
+      continue;
+    }
+    for (let i = 0; i < perParent; i += 1) {
+      let alias = "";
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        alias = buildPlusAlias(parentEmail, randomAliasSuffix(6));
+        if (!byEmail.has(alias.toLowerCase())) break;
+        alias = "";
+      }
+      if (!alias) {
+        skipped += 1;
+        continue;
+      }
+      const record: EmailRecord = {
+        id: stableId(alias),
+        email: alias,
+        parentEmail,
+        otpMode: parent.otpMode || "auto",
+        password: parent.password,
+        mailboxUrl: parent.mailboxUrl,
+        clientId: parent.clientId,
+        refreshToken: parent.refreshToken,
+        raw: `${alias}----alias-of----${parentEmail}`,
+        status: "free",
+        importedAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      emails.push(record);
+      byEmail.add(alias.toLowerCase());
+      createdItems.push({parentEmail, email: alias});
+    }
+  }
+
+  return {created: createdItems.length, skipped, items: createdItems.slice(0, 40)};
+}
+
+async function loadBundleModules() {
+  await ensureCompatBundleConfig();
+  const srcDir = path.join(appConfig.referenceBundlePath, "codex_register", "src");
+  const openaiPath = pathToFileURL(path.join(srcDir, "openai.ts")).href;
+  const devicePath = pathToFileURL(path.join(srcDir, "device-profile.ts")).href;
+  const sub2ApiPath = pathToFileURL(path.join(srcDir, "sub2api.ts")).href;
+  const mailboxPath = pathToFileURL(path.join(srcDir, "mailbox-url.ts")).href;
+  const [openai, device, sub2api, mailbox] = await Promise.all([
+    import(openaiPath),
+    import(devicePath),
+    import(sub2ApiPath),
+    import(mailboxPath),
+  ]);
+  return {
+    OpenAIClient: openai.OpenAIClient,
+    generateRandomDeviceProfile: device.generateRandomDeviceProfile,
+    Sub2ApiClient: sub2api.Sub2ApiClient,
+    MailboxUrlCodeProvider: mailbox.MailboxUrlCodeProvider,
+  };
+}
+
+function assertNotCanceled(task: K12Task): void {
+  if (task.cancelRequested) {
+    throw new Error("任务已取消");
+  }
+}
+
+function isAddPhoneUrl(value: string): boolean {
+  return value.startsWith(`${AUTH_BASE_URL}/add-phone`);
+}
+
+function isAddPhoneFlowError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\/add-phone|add-phone/i.test(message);
+}
+
+function isInvalidPasswordError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "object" && error && "message" in error
+      ? String((error as {message?: unknown}).message || "")
+      : String(error);
+  return /invalid_username_or_password|Login failed|PasswordVerify/i.test(message);
+}
+
+function isInvalidAuthStateError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "object" && error && "message" in error
+      ? String((error as {message?: unknown}).message || "")
+      : String(error);
+  return /invalid_state|invalid_auth_step|Invalid authorization step|sign-in session is no longer valid/i.test(message);
+}
+
+function isOpenAiAccountBannedMessage(value: unknown): boolean {
+  const message = value instanceof Error ? value.message : String(value || "");
+  return /account_deactivated|account disabled|account has been (?:deleted|deactivated|disabled|suspended)|account.*(?:suspended|banned|terminated|deactivated|disabled)|user.*(?:suspended|banned|deactivated|disabled)|账号已停用|账户已停用|账号已被删除|账户已被删除|账号已封|账号被封|封号|被封禁|停用/i.test(message);
+}
+
+function isEmailOtpSendStepError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? error.message
+    : typeof error === "object" && error && "message" in error
+      ? String((error as {message?: unknown}).message || "")
+      : String(error);
+  return message.includes(AUTH_EMAIL_OTP_SEND_URL) || /email-otp\/send/i.test(message);
+}
+
+function authStepFromError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const knownSteps = [
+    `${AUTH_BASE_URL}/log-in/password`,
+    AUTH_CREATE_ACCOUNT_PASSWORD_URL,
+    AUTH_EMAIL_OTP_SEND_URL,
+    `${AUTH_BASE_URL}/email-verification`,
+    AUTH_ABOUT_YOU_URL,
+    `${AUTH_BASE_URL}/add-phone`,
+    `${AUTH_BASE_URL}/add-email`,
+    CODEX_CONSENT_URL,
+  ];
+  return knownSteps.find((step) => message.includes(step)) || "";
+}
+
+function normalizeFlowError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (isOpenAiAccountBannedMessage(message)) return "GPT 账号已被 OpenAI 停用/封禁";
+  if (isAddPhoneFlowError(error)) {
+    return "登录后触发 add-phone 手机接码页面，按 K12 规则判定失败";
+  }
+  return message;
+}
+
+async function sleep(ms: number): Promise<void> {
+  if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sleepForTask(task: K12Task, ms: number): Promise<void> {
+  const deadline = Date.now() + Math.max(0, ms);
+  while (Date.now() < deadline) {
+    assertNotCanceled(task);
+    await sleep(Math.min(250, deadline - Date.now()));
+  }
+  assertNotCanceled(task);
+}
+
+function parseTimeMs(value?: string): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function taskRunAfterMs(task: Pick<K12Task, "runAfter">): number | undefined {
+  return parseTimeMs(task.runAfter);
+}
+
+function formatDurationMs(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const parts: string[] = [];
+  if (hours) parts.push(`${hours}小时`);
+  if (minutes) parts.push(`${minutes}分钟`);
+  if (!hours && !minutes) parts.push(`${seconds}秒`);
+  return parts.join("") || "0秒";
+}
+
+function formatLocalDateTime(value: string): string {
+  const parsed = parseTimeMs(value);
+  if (!parsed) return value;
+  return new Date(parsed).toLocaleString("zh-CN", {hour12: false});
+}
+
+function isOpenAiRateLimitMessage(value: unknown): boolean {
+  const message = value instanceof Error ? value.message : String(value || "");
+  return /\b429\b|rate[_ -]?limit(?:ed|_exceeded)?|too many requests/i.test(message);
+}
+
+function isOpenAiTransientMessage(value: unknown): boolean {
+  const message = value instanceof Error ? value.message : String(value || "");
+  return isOpenAiRateLimitMessage(message)
+    || /K12\s+(?:request|accept).*HTTP\s+403|HTTP\s+403:[\s\S]*?(?:Just a moment|challenge|Cloudflare|enable JavaScript)|fetch failed|UND_ERR|ECONNRESET|ETIMEDOUT|ECONNREFUSED|Connect Timeout|wrong version number|tls_validate_record_header|other side closed|socket disconnected|network socket/i.test(message);
+}
+
+function openAiRetryReasonLabel(message: string): string {
+  return isOpenAiRateLimitMessage(message) ? "OpenAI 限流" : "OpenAI 网络/风控临时失败";
+}
+
+function scheduleOpenAiTransientRetry(task: K12Task, email: EmailRecord, message: string): boolean {
+  if (task.cancelRequested || !isOpenAiTransientMessage(message)) return false;
+  const retryCount = Math.max(0, task.autoRetryCount || 0);
+  if (retryCount >= OPENAI_RATE_LIMIT_AUTO_RETRY_MAX) return false;
+
+  const delayMs = OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS[retryCount]
+    ?? OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS[OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS.length - 1];
+  const nextRetryCount = retryCount + 1;
+  const runAfter = new Date(Date.now() + delayMs).toISOString();
+  const shortMessage = message.length > 500 ? `${message.slice(0, 500)}...` : message;
+  const reasonLabel = openAiRetryReasonLabel(message);
+
+  task.status = "queued";
+  task.error = `${reasonLabel}，自动冷却到 ${formatLocalDateTime(runAfter)} 后重试 (${nextRetryCount}/${OPENAI_RATE_LIMIT_AUTO_RETRY_MAX}): ${shortMessage}`;
+  task.runAfter = runAfter;
+  task.autoRetryCount = nextRetryCount;
+  task.waitingOtp = false;
+  task.waitingOtpLabel = undefined;
+  task.waitingOtpEmail = undefined;
+  task.waitingOtpSince = undefined;
+  task.updatedAt = nowIso();
+
+  email.status = "running";
+  email.lastTaskId = task.id;
+  email.lastError = task.error;
+  email.updatedAt = nowIso();
+
+  appendLog(
+    task,
+    "warn",
+    `${reasonLabel}，任务不判失败，冷却 ${formatDurationMs(delayMs)} 后自动重试: ${formatLocalDateTime(runAfter)}，次数 ${nextRetryCount}/${OPENAI_RATE_LIMIT_AUTO_RETRY_MAX}`,
+  );
+  appendLog(task, "warn", `临时失败原始错误: ${shortMessage}`);
+  return true;
+}
+
+function queuedTaskBlockedUntilMs(task: K12Task, nowMs: number): number | undefined {
+  const runAfter = taskRunAfterMs(task);
+  return runAfter && runAfter > nowMs ? runAfter : undefined;
+}
+
+function scheduleTaskSchedulerWake(runAtMs?: number): void {
+  if (taskSchedulerTimer) {
+    clearTimeout(taskSchedulerTimer);
+    taskSchedulerTimer = undefined;
+  }
+  if (!runAtMs || !Number.isFinite(runAtMs)) return;
+  const delayMs = Math.max(250, Math.min(runAtMs - Date.now(), 2_147_483_647));
+  taskSchedulerTimer = setTimeout(() => {
+    taskSchedulerTimer = undefined;
+    scheduleTasks();
+  }, delayMs);
+}
+
+async function sendK12Invite(task: K12Task, client: any, accessToken: string, workspaceId: string, route: K12Route): Promise<K12WorkspaceResult> {
+  let last: K12WorkspaceResult | null = null;
+  for (let attempt = 1; attempt <= appConfig.joinMaxRetries + 1; attempt += 1) {
+    assertNotCanceled(task);
+    const url = `https://chatgpt.com/backend-api/accounts/${encodeURIComponent(workspaceId)}/invites/${route}`;
+    appendLog(task, "info", `K12 ${route}: POST ${workspaceId.slice(0, 8)}... 第 ${attempt} 次`);
+    try {
+      const response = await client.fetch(url, {
+        method: "POST",
+        headers: {
+          accept: "*/*",
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+          origin: CHATGPT_BASE_URL,
+          referer: `${CHATGPT_BASE_URL}/`,
+          "oai-device-id": randomUUID(),
+          "oai-language": "zh-CN",
+          "user-agent": "Mozilla/5.0 K12SpaceConsole/0.1",
+        },
+        body: "",
+      });
+      const body = await response.text();
+      last = {
+        workspaceId,
+        route,
+        ok: response.ok,
+        status: response.status,
+        body: body.slice(0, 500),
+        attempt,
+      };
+      if (response.ok) {
+        appendLog(task, "ok", `K12 ${workspaceId.slice(0, 8)}... HTTP ${response.status}`);
+        return last;
+      }
+      appendLog(task, "warn", `K12 ${workspaceId.slice(0, 8)}... HTTP ${response.status}: ${body.slice(0, 180)}`);
+    } catch (error) {
+      last = {workspaceId, route, ok: false, status: 0, body: error instanceof Error ? error.message : String(error), attempt};
+      appendLog(task, "warn", `K12 ${workspaceId.slice(0, 8)}... 网络错误: ${last.body}`);
+    }
+    if (attempt <= appConfig.joinMaxRetries) await sleep(appConfig.joinIntervalMs * attempt);
+  }
+  return last || {workspaceId, route, ok: false, status: 0, body: "未执行", attempt: 0};
+}
+
+async function appendTokenOut(token: string): Promise<void> {
+  const filePath = appConfig.tokenOut;
+  if (!filePath || !token) return;
+  const normalizedPath = path.resolve(filePath);
+  await runFileWriteQueued(normalizedPath, async () => {
+    await mkdir(path.dirname(normalizedPath), {recursive: true});
+    let knownTokens = tokenOutLinesByPath.get(normalizedPath);
+    let leadingNewline = "";
+    if (!knownTokens) {
+      const existing = await readFile(normalizedPath, "utf8").catch(() => "");
+      knownTokens = new Set(existing.split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
+      tokenOutLinesByPath.set(normalizedPath, knownTokens);
+      leadingNewline = existing && !existing.endsWith("\n") ? "\n" : "";
+    }
+    if (knownTokens.has(token)) return;
+    await appendFile(normalizedPath, `${leadingNewline}${token}\n`, "utf8");
+    knownTokens.add(token);
+  });
+}
+
+async function hydrateTaskAccessTokensFromTokenOut(): Promise<boolean> {
+  const filePath = appConfig.tokenOut;
+  if (!filePath) return false;
+  const raw = await readFile(filePath, "utf8").catch(() => "");
+  const tokens = raw
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (!tokens.length) return false;
+
+  let changed = false;
+  for (const token of tokens) {
+    const info = summarizeToken(token);
+    if (!info.hash) continue;
+    for (const task of tasks) {
+      if (task.accessToken) continue;
+      if (task.accessTokenHash && task.accessTokenHash === info.hash) {
+        task.accessToken = token;
+        changed = true;
+        continue;
+      }
+      if (task.accessTokenPreview && task.accessTokenPreview === info.preview) {
+        task.accessToken = token;
+        task.accessTokenHash ||= info.hash;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+async function ensureChatGptCsrfCookie(client: any): Promise<void> {
+  if (typeof client.readCookie !== "function") return;
+  const existing = await client.readCookie(CHATGPT_BASE_URL, "__Host-next-auth.csrf-token").catch(() => "");
+  if (existing) return;
+
+  await client.fetch(`${CHATGPT_BASE_URL}/api/auth/csrf`, {
+    method: "GET",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      referer: `${CHATGPT_BASE_URL}/`,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+  }).catch(() => undefined);
+}
+
+async function sendEmailOtpForLogin(client: any, referer = `${AUTH_BASE_URL}/log-in/password`): Promise<string> {
+  const response = await client.fetch(AUTH_PASSWORDLESS_SEND_OTP_URL, {
+    method: "POST",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: AUTH_BASE_URL,
+      referer,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`PasswordlessSendOtp 请求失败: HTTP ${response.status} ${body.slice(0, 500)}`);
+  }
+  const payload = (await response.json()) as {continue_url?: string; page?: {payload?: {url?: string}}};
+  const nextUrl = String(payload.page?.payload?.url || payload.continue_url || `${AUTH_BASE_URL}/email-verification`);
+  return new URL(nextUrl, AUTH_BASE_URL).toString();
+}
+
+async function sendEmailOtpForSignup(client: any, referer = AUTH_CREATE_ACCOUNT_PASSWORD_URL): Promise<string> {
+  const response = await client.fetch(AUTH_EMAIL_OTP_SEND_URL, {
+    method: "GET",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      referer,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(`EmailOtpSendSignup 请求失败: HTTP ${response.status} ${body.slice(0, 500)}`);
+  }
+  const payload = (await response.json()) as {continue_url?: string};
+  return String(payload.continue_url || "");
+}
+
+function randomProfile(): {name: string; birthdate: string} {
+  const firstNames = [
+    "Ethan",
+    "Noah",
+    "Liam",
+    "Mason",
+    "Lucas",
+    "Logan",
+    "Owen",
+    "Ryan",
+    "Leo",
+    "Adam",
+    "Ella",
+    "Ava",
+    "Mia",
+    "Luna",
+    "Chloe",
+    "Grace",
+    "Ruby",
+    "Nora",
+    "Ivy",
+    "Sofia",
+  ];
+  const lastNames = [
+    "Smith",
+    "Brown",
+    "Taylor",
+    "Walker",
+    "Wilson",
+    "Clark",
+    "Hall",
+    "Young",
+    "Allen",
+    "King",
+    "Scott",
+    "Green",
+    "Baker",
+    "Adams",
+    "Turner",
+  ];
+  const pick = (items: string[]) => items[Math.floor(Math.random() * items.length)];
+  const randomInt = (min: number, max: number) => Math.floor(Math.random() * (max - min + 1)) + min;
+  const age = randomInt(25, 34);
+  const today = new Date();
+  const birthYear = today.getFullYear() - age;
+  const birthMonth = randomInt(1, 12);
+  const maxDay = new Date(birthYear, birthMonth, 0).getDate();
+  const birthDay = randomInt(1, maxDay);
+  return {
+    name: `${pick(firstNames)} ${pick(lastNames)}`,
+    birthdate: [
+      birthYear,
+      `${birthMonth}`.padStart(2, "0"),
+      `${birthDay}`.padStart(2, "0"),
+    ].join("-"),
+  };
+}
+
+async function readAuthJsonResponse(response: Response): Promise<{continue_url?: string; page?: {payload?: {url?: string}}}> {
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`CreateAccount 请求失败: HTTP ${response.status} ${text.slice(0, 500)}`);
+  }
+  try {
+    return JSON.parse(text) as {continue_url?: string; page?: {payload?: {url?: string}}};
+  } catch {
+    throw new Error(`CreateAccount 响应不是 JSON: ${text.slice(0, 300)}`);
+  }
+}
+
+async function completeAboutYou(client: any, task?: K12Task): Promise<string> {
+  const profile = randomProfile();
+  if (task) appendLog(task, "info", `about-you 创建资料: ${profile.name}, ${profile.birthdate}`);
+  const sentinelToken = typeof client.fetchSentinelToken === "function"
+    ? await client.fetchSentinelToken("oauth_create_account")
+    : "";
+  const response = await client.fetch(`${AUTH_BASE_URL}/api/accounts/create_account`, {
+    method: "POST",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: AUTH_BASE_URL,
+      referer: AUTH_ABOUT_YOU_URL,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+      ...(sentinelToken ? {"openai-sentinel-token": sentinelToken} : {}),
+    }),
+    body: JSON.stringify(profile),
+  });
+  const payload = await readAuthJsonResponse(response);
+  return String(payload.page?.payload?.url || payload.continue_url || "");
+}
+
+interface AuthWorkspaceChoice {
+  workspaceId: string;
+  label: string;
+  source: string;
+}
+
+interface WorkspaceDiscoveryResult {
+  sessionAccessToken: string;
+  sessionWorkspaceIds: string[];
+  sessionChoices: AuthWorkspaceChoice[];
+  pageChoices: AuthWorkspaceChoice[];
+  cookieChoices: AuthWorkspaceChoice[];
+}
+
+function pushAuthWorkspaceChoice(choices: AuthWorkspaceChoice[], seen: Set<string>, workspaceId: string, label: string, source: string): void {
+  const normalized = workspaceId.trim();
+  if (!WORKSPACE_ID_PATTERN.test(normalized)) return;
+  const key = normalized.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  choices.push({workspaceId: normalized, label: label.slice(0, 180), source});
+}
+
+function authWorkspaceJsonLabel(record: Record<string, unknown>): string {
+  const parts = [
+    asString(record.name),
+    asString(record.display_name || record.displayName),
+    asString(record.title),
+    asString(record.slug),
+    asString(record.kind),
+    asString(record.type),
+    asString(record.plan_type || record.planType || record.subscription_plan),
+    asString(record.role),
+  ].filter(Boolean);
+  return parts.join(" ");
+}
+
+function isWorkspaceLikeJsonRecord(record: Record<string, unknown>): boolean {
+  const keys = Object.keys(record).map((key) => key.toLowerCase());
+  if (keys.some((key) => /workspace|account|organization|org|tenant/.test(key))) return true;
+  if (keys.some((key) => /kind|type|plan|role|entitlement|subscription|seat|member/.test(key))) return true;
+  const label = authWorkspaceJsonLabel(record).toLowerCase();
+  return /workspace|account|organization|personal|default|free|team|school|k12|个人|团队|组织|学校/.test(label);
+}
+
+function collectAuthWorkspaceChoicesFromJson(
+  value: unknown,
+  choices: AuthWorkspaceChoice[],
+  seen: Set<string>,
+  source: string,
+  parentHint = "",
+): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectAuthWorkspaceChoicesFromJson(item, choices, seen, source, parentHint);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  const ownLabel = authWorkspaceJsonLabel(record);
+  const hint = `${parentHint} ${ownLabel} ${Object.keys(record).join(" ")}`.trim();
+  const workspaceLike = isWorkspaceLikeJsonRecord(record) || /workspace|account|organization|personal|default|free|team|school|k12|个人|团队|组织|学校/i.test(parentHint);
+
+  for (const key of ["workspace_id", "workspaceId", "account_id", "accountId", "organization_id", "organizationId"]) {
+    const id = normalizeWorkspaceId(record[key]);
+    if (id) pushAuthWorkspaceChoice(choices, seen, id, hint, source);
+  }
+
+  const genericId = normalizeWorkspaceId(record.id);
+  if (genericId && workspaceLike) {
+    pushAuthWorkspaceChoice(choices, seen, genericId, hint, source);
+  }
+
+  for (const [key, child] of Object.entries(record)) {
+    const childHint = /workspace|account|organization|org|tenant|personal|default|free|team|school|k12/i.test(key)
+      ? `${hint} ${key}`
+      : hint;
+    collectAuthWorkspaceChoicesFromJson(child, choices, seen, source, childHint);
+  }
+}
+
+function parseJsonWorkspaceChoicesFromHtml(html: string, choices: AuthWorkspaceChoice[], seen: Set<string>): void {
+  for (const match of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = match[1] || "";
+    const body = decodeHtmlEntities(match[2] || "").trim();
+    if (!body) continue;
+    const id = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1] || "";
+    const type = attrs.match(/\btype\s*=\s*["']([^"']+)["']/i)?.[1] || "";
+    const source = id === "__NEXT_DATA__" ? "next-data" : "script-json";
+    const shouldParseDirectJson = id === "__NEXT_DATA__" || /json/i.test(type) || /^[\[{]/.test(body);
+    if (shouldParseDirectJson) {
+      try {
+        collectAuthWorkspaceChoicesFromJson(JSON.parse(body), choices, seen, source);
+        continue;
+      } catch {
+        // Not all script blocks are pure JSON.
+      }
+    }
+
+    for (const jsonMatch of body.matchAll(/(?:workspaces|accounts|organizations|available_workspaces|availableAccounts)\s*[:=]\s*(\[[\s\S]{0,12000}?\]|\{[\s\S]{0,12000}?\})/gi)) {
+      const candidate = jsonMatch[1].trim().replace(/;$/g, "");
+      try {
+        collectAuthWorkspaceChoicesFromJson(JSON.parse(candidate), choices, seen, "embedded-json");
+      } catch {
+        // Embedded state can be JavaScript rather than JSON.
+      }
+    }
+  }
+}
+
+function parseAuthWorkspaceChoices(html: string): AuthWorkspaceChoice[] {
+  const choices: AuthWorkspaceChoice[] = [];
+  const seen = new Set<string>();
+
+  parseJsonWorkspaceChoicesFromHtml(html, choices, seen);
+
+  for (const match of html.matchAll(/<(button|option|label|li|div)\b[\s\S]*?<\/\1>/gi)) {
+    const block = match[0];
+    if (!/(workspace[_-]?id|workspaceId|account[_-]?id|accountId|personal|default|free|个人)/i.test(block)) continue;
+    const id = block.match(WORKSPACE_ID_PATTERN_GLOBAL)?.[0] || "";
+    if (!id) continue;
+    pushAuthWorkspaceChoice(choices, seen, id, textFromHtml(block), `html:${match[1].toLowerCase()}`);
+  }
+
+  for (const match of html.matchAll(/["'](?:workspace_id|workspaceId|account_id|accountId|id)["']\s*:\s*["']([^"']+)["']/gi)) {
+    const id = match[1];
+    const index = match.index || 0;
+    const windowText = html.slice(Math.max(0, index - 260), Math.min(html.length, index + 360));
+    if (!/(workspace|account|personal|default|free|plan|个人|账号|账户)/i.test(windowText)) continue;
+    pushAuthWorkspaceChoice(choices, seen, id, textFromHtml(windowText), "json");
+  }
+
+  for (const match of html.matchAll(WORKSPACE_ID_PATTERN_GLOBAL)) {
+    const id = match[0];
+    const index = match.index || 0;
+    const windowText = html.slice(Math.max(0, index - 260), Math.min(html.length, index + 360));
+    if (!/(workspace[_-]?id|workspaceId|account[_-]?id|accountId|personal|default|free|plan|个人|账号|账户)/i.test(windowText)) continue;
+    pushAuthWorkspaceChoice(choices, seen, id, textFromHtml(windowText), "window");
+  }
+
+  return choices;
+}
+
+function authWorkspaceTargetIdSet(task?: K12Task): Set<string> {
+  return new Set((task ? targetK12WorkspaceIds(task) : appConfig.workspaceIds).map((item) => item.toLowerCase()));
+}
+
+function isInvalidAuthWorkspaceId(email: EmailRecord | undefined, workspaceId: string): boolean {
+  const id = workspaceId.trim().toLowerCase();
+  return !!id && (email?.invalidAuthWorkspaceIds || []).some((item) => item.trim().toLowerCase() === id);
+}
+
+function isLikelyBaseWorkspaceChoice(choice: AuthWorkspaceChoice, task?: K12Task): boolean {
+  const id = choice.workspaceId.toLowerCase();
+  const targets = authWorkspaceTargetIdSet(task);
+  if (targets.has(id)) return false;
+  const text = `${choice.label} ${choice.source}`.toLowerCase();
+  if (/personal|default|free|individual|个人|账号|账户/.test(text)) return true;
+  if (/k12|team|school|organization|团队|组织|学校/.test(text)) return false;
+  return !targets.has(id);
+}
+
+function countTargetWorkspaceHits(ids: Iterable<string>, task?: K12Task): number {
+  const targets = authWorkspaceTargetIdSet(task);
+  let count = 0;
+  for (const id of ids) {
+    if (targets.has(id.trim().toLowerCase())) count += 1;
+  }
+  return count;
+}
+
+function baseCacheState(email: EmailRecord | undefined, ids: Iterable<string>): "hit" | "miss" {
+  const cached = email?.loginBaseWorkspaceId?.trim().toLowerCase();
+  if (!cached) return "miss";
+  for (const id of ids) {
+    if (id.trim().toLowerCase() === cached) return "hit";
+  }
+  return "miss";
+}
+
+function orderLoginBaseWorkspaceChoices(choices: AuthWorkspaceChoice[], task?: K12Task, email?: EmailRecord): AuthWorkspaceChoice[] {
+  const configuredK12Ids = new Set(appConfig.workspaceIds.map((item) => item.toLowerCase()));
+  const targetIds = new Set((task ? targetK12WorkspaceIds(task) : []).map((item) => item.toLowerCase()));
+  return [...choices].filter((choice) => !isInvalidAuthWorkspaceId(email, choice.workspaceId)).sort((a, b) => {
+    const score = (choice: AuthWorkspaceChoice): number => {
+      const id = choice.workspaceId.toLowerCase();
+      const text = `${choice.label} ${choice.source}`.toLowerCase();
+      let value = 0;
+      if (choice.source === "cache") value += 1000;
+      if (choice.source === "session") value += 180;
+      if (choice.source === "next-data" || choice.source === "script-json" || choice.source === "embedded-json") value += 120;
+      if (choice.source.startsWith("html:")) value += 80;
+      if (choice.source === "cookie") value += 30;
+      if (!configuredK12Ids.has(id)) value += 120;
+      if (!targetIds.has(id)) value += 40;
+      if (/personal|default|free|individual|个人|账号|账户/.test(text)) value += 60;
+      if (/k12|team|school|organization|workspace|团队|组织|学校/.test(text)) value -= 20;
+      if (configuredK12Ids.has(id)) value -= 80;
+      if (targetIds.has(id)) value -= 120;
+      return value;
+    };
+    return score(b) - score(a);
+  });
+}
+
+function workspaceChoicesFromIds(ids: string[], source: string, label = ""): AuthWorkspaceChoice[] {
+  const choices: AuthWorkspaceChoice[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    pushAuthWorkspaceChoice(choices, seen, id, label || source, source);
+  }
+  return choices;
+}
+
+function dedupeWorkspaceChoices(choices: AuthWorkspaceChoice[]): AuthWorkspaceChoice[] {
+  const seen = new Set<string>();
+  const result: AuthWorkspaceChoice[] = [];
+  for (const choice of choices) {
+    const id = choice.workspaceId.trim().toLowerCase();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    result.push(choice);
+  }
+  return result;
+}
+
+function appendWorkspaceDiscoveryLog(
+  task: K12Task | undefined,
+  email: EmailRecord | undefined,
+  source: "session" | "auth_page" | "cookie",
+  workspaceIds: string[],
+): void {
+  if (!task) return;
+  appendLog(
+    task,
+    "info",
+    `workspace 发现阶段: source=${source}, visible=${workspaceIds.length}, target_hits=${countTargetWorkspaceHits(workspaceIds, task)}, base_cache=${baseCacheState(email, workspaceIds)}`,
+  );
+}
+
+async function discoverSessionWorkspaceContext(client: any, task: K12Task | undefined, email: EmailRecord | undefined): Promise<Pick<WorkspaceDiscoveryResult, "sessionAccessToken" | "sessionWorkspaceIds" | "sessionChoices">> {
+  let accessToken = "";
+  try {
+    if (typeof client.getChatGPTAccessToken === "function") {
+      accessToken = String(await client.getChatGPTAccessToken());
+    }
+  } catch {
+    appendWorkspaceDiscoveryLog(task, email, "session", []);
+    return {sessionAccessToken: "", sessionWorkspaceIds: [], sessionChoices: []};
+  }
+  if (!accessToken) {
+    appendWorkspaceDiscoveryLog(task, email, "session", []);
+    return {sessionAccessToken: "", sessionWorkspaceIds: [], sessionChoices: []};
+  }
+
+  let ids: string[] = [];
+  try {
+    const result = await fetchChatGptAccountsCheckPayload(client, accessToken);
+    if (result.ok && result.payload !== undefined) {
+      ids = extractWorkspaceIdsFromAccountsCheck(result.payload);
+      await updateEmailVisibleWorkspaceIds(email, ids, task, "accounts/check");
+    } else if (task) {
+      appendLog(task, "warn", `workspace 发现阶段: source=session accounts/check 失败 HTTP ${result.status}: ${result.text.slice(0, 160)}`);
+    }
+  } catch (error) {
+    if (task) appendLog(task, "warn", `workspace 发现阶段: source=session accounts/check 异常: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const tokenAccountId = normalizeWorkspaceId(summarizeToken(accessToken).accountId);
+  const candidateIds = ids.length ? ids : (tokenAccountId ? [tokenAccountId] : []);
+  appendWorkspaceDiscoveryLog(task, email, "session", candidateIds);
+  return {
+    sessionAccessToken: accessToken,
+    sessionWorkspaceIds: ids,
+    sessionChoices: workspaceChoicesFromIds(candidateIds, "session", "accounts/check or current session"),
+  };
+}
+
+async function discoverCookieWorkspaceChoices(client: any): Promise<AuthWorkspaceChoice[]> {
+  const choices: AuthWorkspaceChoice[] = [];
+  const seen = new Set<string>();
+  const candidates = await getAuthSessionCandidates(client);
+  for (const candidate of candidates) {
+    collectAuthWorkspaceChoicesFromJson(candidate, choices, seen, "cookie");
+  }
+  return choices;
+}
+
+function isInvalidWorkspaceSelectedMessage(message: string): boolean {
+  return /invalid_workspace_selected|invalid workspace selected|workspace_selected.*invalid/i.test(message);
+}
+
+async function trySelectLoginBaseWorkspaceChoice(
+  client: any,
+  choice: AuthWorkspaceChoice,
+  referer: string,
+  task: K12Task | undefined,
+  email: EmailRecord | undefined,
+  label = "auth workspace/select(base)",
+): Promise<{nextUrl: string; error: string}> {
+  const result = await postAuthWorkspaceSelect(client, choice.workspaceId, referer, task, label);
+  if (result.nextUrl) return result;
+  if (isInvalidWorkspaceSelectedMessage(result.error)) {
+    await recordInvalidAuthWorkspaceId(email, choice.workspaceId, task, "invalid_workspace_selected");
+  }
+  return result;
+}
+
+async function postAuthWorkspaceSelect(
+  client: any,
+  workspaceId: string,
+  referer: string,
+  task: K12Task | undefined,
+  label = "auth workspace/select",
+): Promise<{nextUrl: string; error: string}> {
+  if (task) appendLog(task, "info", `${label}: ${workspaceId}`);
+  const response = await client.fetch(AUTH_WORKSPACE_SELECT_URL, {
+    method: "POST",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: AUTH_BASE_URL,
+      referer,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+    body: JSON.stringify({workspace_id: workspaceId}),
+  });
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    const error = `workspace_id=${workspaceId} HTTP ${response.status}: ${text.slice(0, 240)}`;
+    if (task) appendLog(task, "warn", error);
+    return {nextUrl: "", error};
+  }
+  try {
+    const data = JSON.parse(text) as {continue_url?: string; page?: {payload?: {url?: string}}};
+    const nextUrl = String(data.page?.payload?.url || data.continue_url || "");
+    if (nextUrl) return {nextUrl: new URL(nextUrl, AUTH_BASE_URL).toString(), error: ""};
+    return {nextUrl: "", error: `workspace_id=${workspaceId} 响应缺少 continue_url: ${text.slice(0, 240)}`};
+  } catch {
+    return {nextUrl: "", error: `workspace_id=${workspaceId} 非 JSON 响应: ${text.slice(0, 240)}`};
+  }
+}
+
+async function selectLoginBaseWorkspace(client: any, task: K12Task | undefined, referer = AUTH_WORKSPACE_URL): Promise<string> {
+  const email = emailForTask(task);
+  const sessionDiscovery = await discoverSessionWorkspaceContext(client, task, email);
+  const response = await client.fetch(referer, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      referer: AUTH_BASE_URL,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  const redirected = response.headers.get("location");
+  if (redirected) return new URL(redirected, referer).toString();
+
+  const html = await response.text().catch(() => "");
+  const pageChoices = parseAuthWorkspaceChoices(html);
+  const cookieChoices = await discoverCookieWorkspaceChoices(client);
+  appendWorkspaceDiscoveryLog(task, email, "auth_page", pageChoices.map((item) => item.workspaceId));
+  appendWorkspaceDiscoveryLog(task, email, "cookie", cookieChoices.map((item) => item.workspaceId));
+
+  const choices = dedupeWorkspaceChoices(orderLoginBaseWorkspaceChoices([
+    ...sessionDiscovery.sessionChoices,
+    ...pageChoices,
+    ...cookieChoices,
+  ], task, email));
+  const baseChoices = choices.filter((choice) => isLikelyBaseWorkspaceChoice(choice, task));
+  if (task) {
+    appendLog(task, "info", `workspace 页面解析到 ${choices.length} 个候选，其中个人/free 候选 ${baseChoices.length} 个`);
+    for (const choice of baseChoices.slice(0, 8)) {
+      appendLog(task, "info", `workspace candidate ${choice.workspaceId.slice(0, 8)}... source=${choice.source} label=${choice.label.slice(0, 80) || "(empty)"}`);
+    }
+  }
+
+  let lastError = "";
+  const cachedBaseWorkspaceId = normalizeWorkspaceId(email?.loginBaseWorkspaceId);
+  if (cachedBaseWorkspaceId && !isInvalidAuthWorkspaceId(email, cachedBaseWorkspaceId)) {
+    if (task) appendLog(task, "info", `使用缓存个人 workspace: ${cachedBaseWorkspaceId.slice(0, 8)}...`);
+    const result = await trySelectLoginBaseWorkspaceChoice(
+      client,
+      {workspaceId: cachedBaseWorkspaceId, label: "cached loginBaseWorkspaceId", source: "cache"},
+      referer,
+      task,
+      email,
+      "auth workspace/select(base-cache)",
+    );
+    if (result.nextUrl) return result.nextUrl;
+    lastError = result.error;
+  }
+
+  for (const choice of baseChoices.slice(0, 16)) {
+    if (cachedBaseWorkspaceId && sameWorkspaceId(choice.workspaceId, cachedBaseWorkspaceId)) continue;
+    const result = await trySelectLoginBaseWorkspaceChoice(client, choice, referer, task, email);
+    if (result.nextUrl) return result.nextUrl;
+    lastError = result.error;
+  }
+
+  if (task) appendLog(task, "warn", `workspace 页面未能选择个人/free 上下文，退回目标 workspace 尝试: ${lastError || "no candidates"}`);
+  return selectAuthWorkspace(client, task, referer);
+}
+
+async function selectAuthWorkspace(client: any, task?: K12Task, referer = AUTH_WORKSPACE_URL): Promise<string> {
+  const workspaceIds = task ? targetK12WorkspaceIds(task) : appConfig.workspaceIds;
+  const candidates = Array.from(new Set(workspaceIds.filter(Boolean)));
+  let lastError = "";
+
+  for (const workspaceId of candidates) {
+    const result = await postAuthWorkspaceSelect(client, workspaceId, referer, task);
+    if (result.nextUrl) return result.nextUrl;
+    lastError = result.error;
+    if (task) appendLog(task, "warn", lastError);
+  }
+
+  throw new Error(`auth workspace/select 失败: ${lastError || "unknown"}`);
+}
+
+async function finishChatGptCallback(client: any, callbackUrl: string, task?: K12Task, referer = AUTH_BASE_URL): Promise<void> {
+  const log = (level: LogLevel, message: string) => {
+    if (task) appendLog(task, level, message);
+  };
+  log("info", "完成 ChatGPT callback，建立 Web session");
+  const response = await client.fetch(callbackUrl, {
+    method: "GET",
+    redirect: "follow",
+    headers: oauthBrowserHeaders(client, {
+      referer,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-site",
+    }),
+  });
+  if (!response.ok) {
+    throw new Error(`完成 ChatGPT callback 失败: HTTP ${response.status}`);
+  }
+}
+
+async function continueAuthSteps(
+  client: any,
+  startUrl: string,
+  task: K12Task | undefined,
+  options: {finishChatGptCallback?: boolean; allowConsent?: boolean} = {},
+): Promise<string> {
+  const log = (level: LogLevel, message: string) => {
+    if (task) appendLog(task, level, message);
+  };
+  let continueUrl = startUrl;
+
+  for (let step = 0; step < 12; step += 1) {
+    log("info", `OpenAI auth step: ${continueUrl}`);
+
+    if (continueUrl === `${AUTH_BASE_URL}/log-in/password`) {
+      log("warn", "当前账号进入密码页；按配置不提交密码，尝试改走邮箱验证码登录");
+      try {
+        continueUrl = await sendEmailOtpForLogin(client, `${AUTH_BASE_URL}/log-in/password`);
+      } catch (error) {
+        throw new Error(
+          `账号当前被 OpenAI 判定为密码登录步骤，已按配置尝试邮箱验证码登录，但 OpenAI 未允许发送邮箱验证码；该账号无法仅凭邮箱接码登录。原始错误：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (!continueUrl) {
+        throw new Error("账号当前被 OpenAI 判定为密码登录步骤，已按配置尝试邮箱验证码登录，但 OpenAI 未返回下一步 continue_url");
+      }
+      continue;
+    }
+
+    if (continueUrl === AUTH_CREATE_ACCOUNT_PASSWORD_URL) {
+      log("info", "新增邮箱账号要求创建密码，提交默认密码后继续");
+      if (typeof client.registerPassword !== "function") {
+        throw new Error("新增账号需要创建密码，但参考 OpenAIClient 未暴露 registerPassword()");
+      }
+      continueUrl = await client.registerPassword();
+      continue;
+    }
+
+    if (continueUrl === AUTH_EMAIL_OTP_SEND_URL) {
+      log("info", "OpenAI 要求发送邮箱验证码");
+      continueUrl = await sendEmailOtpForSignup(client, AUTH_CREATE_ACCOUNT_PASSWORD_URL);
+      continue;
+    }
+
+    if (continueUrl === `${AUTH_BASE_URL}/email-verification`) {
+      log("info", "等待邮箱验证码并提交");
+      continueUrl = await client.emailOtpValidate();
+      continue;
+    }
+
+    if (continueUrl === AUTH_ABOUT_YOU_URL) {
+      log("info", "首次登录要求填写基础资料");
+      continueUrl = await completeAboutYou(client, task);
+      continue;
+    }
+
+    if (continueUrl === AUTH_WORKSPACE_URL || continueUrl.startsWith(`${AUTH_WORKSPACE_URL}?`)) {
+      if (task?.runWorkspaceJoin) {
+        log("info", "登录要求选择 workspace，先选择个人/free 上下文，再执行 K12 加入流程");
+        continueUrl = await selectLoginBaseWorkspace(client, task, continueUrl);
+      } else {
+        log("info", "登录要求选择 workspace，优先选择配置的 K12 空间");
+        continueUrl = await selectAuthWorkspace(client, task, continueUrl);
+      }
+      continue;
+    }
+
+    if (continueUrl === `${AUTH_BASE_URL}/add-phone`) {
+      throw new Error("登录后触发 add-phone 手机接码页面，按 K12 规则判定失败");
+    }
+
+    if (continueUrl === `${AUTH_BASE_URL}/add-email`) {
+      throw new Error("登录触发 add-email；K12 当前流程使用邮箱账号登录，未配置额外绑定邮箱");
+    }
+
+    if (options.allowConsent && continueUrl.startsWith(CODEX_CONSENT_URL)) {
+      continueUrl = await continueCodexConsent(client, continueUrl, task);
+      continue;
+    }
+
+    if (options.finishChatGptCallback && continueUrl.startsWith(`${CHATGPT_BASE_URL}/api/auth/callback/openai`)) {
+      await finishChatGptCallback(client, continueUrl, task, AUTH_ABOUT_YOU_URL);
+      return continueUrl;
+    }
+
+    return continueUrl;
+  }
+
+  throw new Error(`OpenAI auth step 处理次数过多，最后停在 ${continueUrl}`);
+}
+
+async function loginAuthFlowWithEmailOtp(
+  client: any,
+  task: K12Task | undefined,
+  options: {finishChatGptCallback?: boolean; allowConsent?: boolean} = {},
+): Promise<string> {
+  let continueUrl = await client.authorizeContinue();
+  return continueAuthSteps(client, continueUrl, task, options);
+}
+
+async function readAndCacheInitialChatGptAccessToken(client: any, task: K12Task, emailAddress: string): Promise<string> {
+  appendLog(task, "info", "读取 https://chatgpt.com/api/auth/session accessToken");
+  const token = String(await client.getChatGPTAccessToken());
+  const email = emailForTask(task) || emails.find((item) => item.email.trim().toLowerCase() === emailAddress.trim().toLowerCase());
+  await cacheLoginBaseWorkspaceFromAccessToken(email, task, token);
+  return token;
+}
+
+async function loginChatGptWebAndGetAccessToken(client: any, task: K12Task, emailAddress: string): Promise<string> {
+  assertNotCanceled(task);
+  appendLog(task, "info", `登录 ChatGPT Web session: ${emailAddress}`);
+  await ensureChatGptCsrfCookie(client);
+  try {
+    await client.authLoginChatGPTWeb();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (isInvalidAuthStateError(error)) {
+      appendLog(task, "warn", "登录 auth session 已失效，重新打开 ChatGPT auth 入口后接管流程");
+      const nextUrl = await openChatGptAuthEntryForWorkspaceSwitch(client, task);
+      await continueAuthSteps(client, nextUrl, task, {finishChatGptCallback: true});
+    } else if (isInvalidPasswordError(error)) {
+      appendLog(task, "warn", "登录流程进入密码验证失败；按配置改走邮箱验证码登录");
+      await continueAuthSteps(client, `${AUTH_BASE_URL}/log-in/password`, task, {finishChatGptCallback: true});
+    } else if (isEmailOtpSendStepError(error)) {
+      appendLog(task, "warn", "登录流程要求邮箱验证码，开始邮件接码");
+      await continueAuthSteps(client, authStepFromError(error) || AUTH_EMAIL_OTP_SEND_URL, task, {finishChatGptCallback: true});
+    } else if (message.includes(AUTH_WORKSPACE_URL)) {
+      appendLog(task, "warn", "登录流程停在 workspace 选择页，先选择个人/free 上下文");
+      await continueAuthSteps(client, AUTH_WORKSPACE_URL, task, {finishChatGptCallback: true});
+    } else if (authStepFromError(error)) {
+      appendLog(task, "warn", `接管 OpenAI auth step: ${authStepFromError(error)}`);
+      await continueAuthSteps(client, authStepFromError(error), task, {finishChatGptCallback: true});
+    } else if (!/__Host-next-auth\.csrf-token|csrf-token/i.test(message)) {
+      throw error;
+    } else {
+      appendLog(task, "warn", "首次未拿到 ChatGPT csrf cookie，刷新 /api/auth/csrf 后重试一次");
+      await client.fetch(`${CHATGPT_BASE_URL}/api/auth/csrf`, {
+        method: "GET",
+        headers: oauthBrowserHeaders(client, {
+          accept: "application/json",
+          referer: `${CHATGPT_BASE_URL}/`,
+          "sec-fetch-dest": "empty",
+          "sec-fetch-mode": "cors",
+          "sec-fetch-site": "same-origin",
+        }),
+      });
+      try {
+        await client.authLoginChatGPTWeb();
+      } catch (retryError) {
+        if (isInvalidAuthStateError(retryError)) {
+          appendLog(task, "warn", "重试后 auth session 仍失效，重新打开 ChatGPT auth 入口后接管流程");
+          const nextUrl = await openChatGptAuthEntryForWorkspaceSwitch(client, task);
+          await continueAuthSteps(client, nextUrl, task, {finishChatGptCallback: true});
+          return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+        }
+        if (isEmailOtpSendStepError(retryError)) {
+          appendLog(task, "warn", "重试后进入邮箱验证码流程，开始邮件接码");
+          await continueAuthSteps(client, authStepFromError(retryError) || AUTH_EMAIL_OTP_SEND_URL, task, {finishChatGptCallback: true});
+          return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+        }
+        if (String(retryError instanceof Error ? retryError.message : retryError).includes(AUTH_WORKSPACE_URL)) {
+          appendLog(task, "warn", "重试后停在 workspace 选择页，先选择个人/free 上下文");
+          await continueAuthSteps(client, AUTH_WORKSPACE_URL, task, {finishChatGptCallback: true});
+          return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+        }
+        if (authStepFromError(retryError)) {
+          appendLog(task, "warn", `重试后接管 OpenAI auth step: ${authStepFromError(retryError)}`);
+          await continueAuthSteps(client, authStepFromError(retryError), task, {finishChatGptCallback: true});
+          return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+        }
+        if (!isInvalidPasswordError(retryError)) throw retryError;
+        appendLog(task, "warn", "重试后仍进入密码验证失败；按配置改走邮箱验证码登录");
+        await continueAuthSteps(client, `${AUTH_BASE_URL}/log-in/password`, task, {finishChatGptCallback: true});
+        return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+      }
+    }
+  }
+  return readAndCacheInitialChatGptAccessToken(client, task, emailAddress);
+}
+
+function extractAccessTokenFromCredentials(credentials: Record<string, unknown>): string {
+  return String(credentials.access_token || credentials.accessToken || "").trim();
+}
+
+function recordAccessToken(task: K12Task, email: EmailRecord, accessToken: string): void {
+  const tokenInfo = summarizeToken(accessToken);
+  task.accessToken = accessToken;
+  task.accessTokenHash = tokenInfo.hash;
+  task.accessTokenPreview = tokenInfo.preview;
+  task.accessTokenEmail = tokenInfo.email || email.email;
+  task.accessTokenExpiresAt = tokenInfo.expiresAt;
+  email.lastAccessTokenHash = tokenInfo.hash;
+  appendLog(task, "ok", `AT 获取成功: ${tokenInfo.preview} plan=${tokenInfo.planType || "?"} account=${tokenInfo.accountId ? tokenInfo.accountId.slice(0, 8) : "?"}`);
+}
+
+function markEmailBanned(email: EmailRecord, reason: string, task?: K12Task): void {
+  email.status = "banned";
+  email.lastError = reason;
+  email.updatedAt = nowIso();
+  for (const queuedTask of tasks) {
+    if (queuedTask.emailId !== email.id || queuedTask.id === task?.id || queuedTask.status !== "queued") continue;
+    queuedTask.status = "failed";
+    queuedTask.error = reason;
+    queuedTask.finishedAt = nowIso();
+    queuedTask.updatedAt = nowIso();
+    appendLog(queuedTask, "error", `当前邮箱记录已标记 GPT 封号，队列任务跳过: ${reason}`);
+  }
+  if (task) {
+    task.error = reason;
+    task.updatedAt = nowIso();
+    appendLog(task, "error", `当前邮箱记录已标记 GPT 封号: ${reason}`);
+  }
+}
+
+function normalizeChatGptUserId(auth: Record<string, unknown>): string {
+  const direct = asString(auth.chatgpt_user_id || auth.user_id);
+  if (direct) return direct;
+  const accountUserId = asString(auth.chatgpt_account_user_id);
+  return accountUserId.includes("__") ? accountUserId.split("__")[0] : accountUserId;
+}
+
+function targetK12WorkspaceIds(task: K12Task): string[] {
+  return Array.from(new Set((task.workspaceIds.length ? task.workspaceIds : appConfig.workspaceIds)
+    .map((item) => item.trim())
+    .filter(Boolean)));
+}
+
+function isK12AccessToken(accessToken: string, task: K12Task): boolean {
+  const tokenInfo = summarizeToken(accessToken);
+  const plan = tokenInfo.planType.toLowerCase();
+  const targetIds = new Set(targetK12WorkspaceIds(task).map((item) => item.toLowerCase()));
+  return plan === "k12" || (!!tokenInfo.accountId && targetIds.has(tokenInfo.accountId.toLowerCase()));
+}
+
+function isAccessTokenForWorkspace(accessToken: string, workspaceId: string): boolean {
+  const tokenInfo = summarizeToken(accessToken);
+  return !!tokenInfo.accountId && tokenInfo.accountId.toLowerCase() === workspaceId.trim().toLowerCase();
+}
+
+function describeAccessTokenContext(accessToken: string): string {
+  const tokenInfo = summarizeToken(accessToken);
+  return `plan=${tokenInfo.planType || "?"} account=${tokenInfo.accountId || "?"} email=${tokenInfo.email || "?"}`;
+}
+
+function workspaceAccountNameSuffix(task: K12Task, accessToken = ""): string {
+  const workspaceIds = targetK12WorkspaceIds(task);
+  const isMultiWorkspace = (task.workspaceBatchTotal || 0) > 1 || workspaceIds.length > 1;
+  if (!isMultiWorkspace) return "";
+  const tokenAccountId = accessToken ? summarizeToken(accessToken).accountId : "";
+  const workspaceId = tokenAccountId || workspaceIds[0] || "";
+  return workspaceId ? workspaceId.slice(0, 8) : "";
+}
+
+function workspaceAccountNameSuffixForWorkspace(task: K12Task, workspaceId: string): string {
+  const workspaceIds = targetK12WorkspaceIds(task);
+  const isMultiWorkspace = (task.workspaceBatchTotal || 0) > 1 || workspaceIds.length > 1;
+  return isMultiWorkspace && workspaceId ? workspaceId.slice(0, 8) : "";
+}
+
+function expectedWorkspaceAccountName(task: K12Task, email: EmailRecord, workspaceId: string): string {
+  const suffix = workspaceAccountNameSuffixForWorkspace(task, workspaceId);
+  if (task.sub2apiNoRtMode === true || !task.runSub2Api) return `${email.email}${suffix ? `--${suffix}` : ""}--noRT`;
+  const primaryGroupName = primarySub2ApiGroupName(task.sub2apiGroupName || appConfig.sub2apiGroupName);
+  return `${email.email}---${primaryGroupName}${suffix ? `---${suffix}` : ""}`;
+}
+
+function accountJsonFileExists(accountName: string): boolean {
+  if (!accountName) return false;
+  const outDir = resolveJsonOutDir();
+  return ["sub2api", "cpa"].some((format) => existsSync(path.join(outDir, `${format}-${sanitizeFileToken(accountName)}.json`)));
+}
+
+function workspaceExported(task: K12Task, email: EmailRecord, workspaceId: string): boolean {
+  return accountJsonFileExists(expectedWorkspaceAccountName(task, email, workspaceId));
+}
+
+function sameWorkspaceId(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
+function emailForTask(task?: K12Task): EmailRecord | undefined {
+  if (!task) return undefined;
+  return emails.find((item) => item.id === task.emailId)
+    || emails.find((item) => item.email.trim().toLowerCase() === task.email.trim().toLowerCase());
+}
+
+function emailVisibleWorkspaceSet(email?: EmailRecord): Set<string> {
+  return new Set((email?.visibleWorkspaceIds || []).map((item) => item.trim().toLowerCase()).filter(Boolean));
+}
+
+function isWorkspaceVisibleInEmailCache(email: EmailRecord | undefined, workspaceId: string): boolean {
+  return emailVisibleWorkspaceSet(email).has(workspaceId.trim().toLowerCase());
+}
+
+async function updateEmailVisibleWorkspaceIds(
+  email: EmailRecord | undefined,
+  workspaceIds: string[],
+  task?: K12Task,
+  source = "accounts/check",
+): Promise<void> {
+  if (!email) return;
+  const normalized = normalizeWorkspaceIdList(workspaceIds).slice(0, 200);
+  const before = (email.visibleWorkspaceIds || []).map((item) => item.toLowerCase()).join(",");
+  const after = normalized.map((item) => item.toLowerCase()).join(",");
+  email.visibleWorkspaceIds = normalized;
+  email.visibleWorkspaceIdsUpdatedAt = nowIso();
+  email.updatedAt = nowIso();
+  if (before !== after && task) {
+    appendLog(task, "info", `workspace 可见缓存已更新: source=${source}, visible=${normalized.length}, target_hits=${countTargetWorkspaceHits(normalized, task)}`);
+  }
+  await persistEmails();
+}
+
+async function cacheLoginBaseWorkspaceFromAccessToken(
+  email: EmailRecord | undefined,
+  task: K12Task | undefined,
+  accessToken: string,
+): Promise<void> {
+  if (!email || !accessToken) return;
+  const info = summarizeToken(accessToken);
+  const accountId = normalizeWorkspaceId(info.accountId);
+  if (!accountId) return;
+  const targetIds = authWorkspaceTargetIdSet(task);
+  const plan = info.planType.trim().toLowerCase();
+  if (plan === "k12" || targetIds.has(accountId.toLowerCase())) return;
+
+  const changed = email.loginBaseWorkspaceId?.toLowerCase() !== accountId.toLowerCase();
+  email.loginBaseWorkspaceId = accountId;
+  email.loginBaseWorkspaceUpdatedAt = nowIso();
+  email.invalidAuthWorkspaceIds = (email.invalidAuthWorkspaceIds || [])
+    .filter((item) => item.trim().toLowerCase() !== accountId.toLowerCase())
+    .slice(-MAX_INVALID_AUTH_WORKSPACE_IDS);
+  email.updatedAt = nowIso();
+  await persistEmails();
+  if (task && changed) {
+    appendLog(task, "ok", `已缓存个人/free workspace: ${accountId.slice(0, 8)}... plan=${plan || "?"}`);
+  }
+}
+
+async function recordInvalidAuthWorkspaceId(
+  email: EmailRecord | undefined,
+  workspaceId: string,
+  task?: K12Task,
+  reason = "invalid_workspace_selected",
+): Promise<void> {
+  const normalized = normalizeWorkspaceId(workspaceId);
+  if (!email || !normalized) return;
+  const invalid = new Set((email.invalidAuthWorkspaceIds || []).map((item) => item.trim().toLowerCase()).filter(Boolean));
+  invalid.add(normalized.toLowerCase());
+  email.invalidAuthWorkspaceIds = Array.from(invalid).slice(-MAX_INVALID_AUTH_WORKSPACE_IDS);
+  if (email.loginBaseWorkspaceId?.trim().toLowerCase() === normalized.toLowerCase()) {
+    email.loginBaseWorkspaceId = undefined;
+    email.loginBaseWorkspaceUpdatedAt = nowIso();
+    if (task) appendLog(task, "warn", `缓存个人 workspace 已失效: ${reason}, 将跳过后续尝试`);
+  }
+  email.updatedAt = nowIso();
+  await persistEmails();
+}
+
+function hasSuccessfulWorkspaceInvite(task: K12Task, workspaceId: string): boolean {
+  return task.workspaceResults.some((item) => (
+    item.ok
+    && item.route === task.route
+    && sameWorkspaceId(item.workspaceId, workspaceId)
+  ));
+}
+
+function retryWorkspaceIdsForTask(source: K12Task, email: EmailRecord): string[] {
+  const workspaceIds = targetK12WorkspaceIds(source);
+  if (workspaceIds.length <= 1) return workspaceIds;
+  if (source.sub2apiNoRtMode === true && source.runSub2Api) return workspaceIds;
+  const missing = workspaceIds.filter((workspaceId) => !workspaceExported(source, email, workspaceId));
+  return missing.length ? missing : workspaceIds;
+}
+
+function safeUrlForLog(value: string): string {
+  try {
+    const url = new URL(value, AUTH_BASE_URL);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return value.length > 120 ? `${value.slice(0, 120)}...` : value;
+  }
+}
+
+async function readChatGptSessionAccessToken(client: any, task: K12Task, reason: string): Promise<string> {
+  appendLog(task, "info", `重新读取 ChatGPT Web AT: ${reason}`);
+  const token = String(await client.getChatGPTAccessToken());
+  appendLog(task, "info", `当前 Web AT 上下文: ${describeAccessTokenContext(token)}`);
+  await cacheLoginBaseWorkspaceFromAccessToken(emailForTask(task), task, token);
+  return token;
+}
+
+function extractChatGptSessionAccessToken(payload: unknown): string {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("ChatGPT session exchange 响应不是 JSON 对象");
+  }
+  const record = payload as Record<string, unknown>;
+  const directToken = asString(record.accessToken || record.access_token);
+  if (directToken) return directToken;
+
+  const tokens = record.tokens;
+  if (tokens && typeof tokens === "object" && !Array.isArray(tokens)) {
+    const nestedToken = asString((tokens as Record<string, unknown>).access_token);
+    if (nestedToken) return nestedToken;
+  }
+
+  throw new Error("ChatGPT session exchange 响应缺少 accessToken/access_token/tokens.access_token");
+}
+
+async function exchangeChatGptSessionTokenForAccount(
+  client: any,
+  task: K12Task,
+  accountId: string,
+  label: string,
+): Promise<string> {
+  const normalizedAccountId = normalizeWorkspaceId(accountId);
+  if (!normalizedAccountId) {
+    throw new Error(`workspace_id 格式无效，无法 session exchange: ${accountId}`);
+  }
+
+  appendLog(task, "info", `使用 ChatGPT session exchange 获取 ${label}: ${normalizedAccountId.slice(0, 8)}...`);
+  const url = new URL(`${CHATGPT_BASE_URL}/api/auth/session`);
+  url.searchParams.set("exchange_workspace_token", "true");
+  url.searchParams.set("workspace_id", normalizedAccountId);
+  url.searchParams.set("reason", "setCurrentAccount");
+
+  const response = await client.fetch(url.toString(), {
+    method: "GET",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json,*/*;q=0.8",
+      referer: `${CHATGPT_BASE_URL}/`,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    throw new Error(`ChatGPT session exchange 失败 workspace=${normalizedAccountId}: HTTP ${response.status}: ${text.slice(0, 500)}`);
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(`ChatGPT session exchange 非 JSON 响应 workspace=${normalizedAccountId}: ${text.slice(0, 500)}`);
+  }
+
+  const accessToken = extractChatGptSessionAccessToken(payload);
+  const jwtPayload = decodeJwtPayload(accessToken);
+  const tokenWorkspaceId = jwtChatGptAccountId(jwtPayload);
+  if (!sameWorkspaceId(tokenWorkspaceId, normalizedAccountId)) {
+    throw new Error(
+      `ChatGPT session exchange 返回的 AT workspace 不匹配: expected=${normalizedAccountId}, actual=${tokenWorkspaceId || "?"}, ${describeAccessTokenContext(accessToken)}`,
+    );
+  }
+
+  appendLog(task, "ok", `session exchange 已确认 ${label}: ${normalizedAccountId.slice(0, 8)}...`);
+  return accessToken;
+}
+
+async function exchangeChatGptWorkspaceSessionToken(
+  client: any,
+  task: K12Task,
+  workspaceId: string,
+): Promise<string> {
+  return exchangeChatGptSessionTokenForAccount(client, task, workspaceId, "workspace AT");
+}
+
+function isLoginBaseAccessToken(task: K12Task, accessToken: string): boolean {
+  const info = summarizeToken(accessToken);
+  const accountId = normalizeWorkspaceId(info.accountId);
+  if (!accountId) return false;
+  if (info.planType.trim().toLowerCase() === "k12") return false;
+  return !authWorkspaceTargetIdSet(task).has(accountId.toLowerCase());
+}
+
+function resolveLoginBaseWorkspaceId(task: K12Task, email: EmailRecord, baseAccessToken: string): string {
+  const tokenAccountId = normalizeWorkspaceId(summarizeToken(baseAccessToken).accountId);
+  if (tokenAccountId && isLoginBaseAccessToken(task, baseAccessToken)) return tokenAccountId;
+
+  const cached = normalizeWorkspaceId(email.loginBaseWorkspaceId);
+  if (cached && !authWorkspaceTargetIdSet(task).has(cached.toLowerCase()) && !isInvalidAuthWorkspaceId(email, cached)) {
+    return cached;
+  }
+
+  throw new Error(
+    "无法恢复 ChatGPT 当前账户到个人/free：缺少可用个人/free workspace id。已阻止 noRT 持久化，避免导出后停留在 K12 workspace 导致批量 401。",
+  );
+}
+
+async function restoreChatGptCurrentAccountToLoginBase(
+  client: any,
+  task: K12Task,
+  email: EmailRecord,
+  baseAccessToken: string,
+  reason: string,
+): Promise<string> {
+  const baseWorkspaceId = resolveLoginBaseWorkspaceId(task, email, baseAccessToken);
+
+  try {
+    const currentToken = String(await client.getChatGPTAccessToken());
+    const currentAccountId = normalizeWorkspaceId(summarizeToken(currentToken).accountId);
+    if (sameWorkspaceId(currentAccountId, baseWorkspaceId) && isLoginBaseAccessToken(task, currentToken)) {
+      await cacheLoginBaseWorkspaceFromAccessToken(email, task, currentToken);
+      appendLog(task, "ok", `当前已在个人/free，无需重复切换 (${reason}): ${baseWorkspaceId.slice(0, 8)}...`);
+      return currentToken;
+    }
+  } catch (error) {
+    appendLog(task, "warn", `读取当前 ChatGPT session 失败，将直接恢复个人/free: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  appendLog(task, "info", `恢复 ChatGPT 当前账户到个人/free (${reason}): ${baseWorkspaceId.slice(0, 8)}...`);
+  const restoredToken = await exchangeChatGptSessionTokenForAccount(client, task, baseWorkspaceId, "个人/free AT");
+  if (!isLoginBaseAccessToken(task, restoredToken)) {
+    throw new Error(`恢复个人/free 后仍不是安全上下文: ${describeAccessTokenContext(restoredToken)}`);
+  }
+  await cacheLoginBaseWorkspaceFromAccessToken(email, task, restoredToken);
+  appendLog(task, "ok", `已恢复 ChatGPT 当前账户到个人/free: ${baseWorkspaceId.slice(0, 8)}...`);
+  return restoredToken;
+}
+
+
+function findWorkspaceInAccountsCheck(payload: unknown, workspaceId: string): Record<string, unknown> | null {
+  if (!payload || typeof payload !== "object") return null;
+  const data = payload as Record<string, unknown>;
+  const targetId = workspaceId.trim().toLowerCase();
+  const accounts = data.accounts;
+  if (accounts && typeof accounts === "object" && !Array.isArray(accounts)) {
+    for (const [key, value] of Object.entries(accounts as Record<string, unknown>)) {
+      if (key.trim().toLowerCase() === targetId && value && typeof value === "object") {
+        return value as Record<string, unknown>;
+      }
+    }
+  }
+  if (Array.isArray(accounts)) {
+    for (const item of accounts) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as Record<string, unknown>;
+      const account = (record.account && typeof record.account === "object" ? record.account : record) as Record<string, unknown>;
+      const id = asString(account.account_id || account.id || record.id);
+      if (id.trim().toLowerCase() === targetId) return record;
+    }
+  }
+  return null;
+}
+
+function collectWorkspaceIdsFromAccountsValue(value: unknown, out: Set<string>, parentHint = ""): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectWorkspaceIdsFromAccountsValue(item, out, parentHint);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  const hint = `${parentHint} ${Object.keys(record).join(" ")}`.trim();
+  const workspaceLike = /account|workspace|organization|org|tenant|entitlement|subscription|plan|member|role/i.test(hint);
+  for (const [key, child] of Object.entries(record)) {
+    const normalized = normalizeWorkspaceId(child);
+    if (normalized && (/^(account[_-]?id|workspace[_-]?id|organization[_-]?id)$/i.test(key) || (key === "id" && workspaceLike))) {
+      out.add(normalized);
+    }
+    collectWorkspaceIdsFromAccountsValue(child, out, /account|workspace|organization|org|tenant/i.test(key) ? `${hint} ${key}` : hint);
+  }
+}
+
+function extractWorkspaceIdsFromAccountsCheck(payload: unknown): string[] {
+  if (!payload || typeof payload !== "object") return [];
+  const data = payload as Record<string, unknown>;
+  const out = new Set<string>();
+  const accounts = data.accounts;
+  if (accounts && typeof accounts === "object") {
+    if (Array.isArray(accounts)) {
+      for (const item of accounts) collectWorkspaceIdsFromAccountsValue(item, out, "accounts");
+    } else {
+      for (const [key, value] of Object.entries(accounts as Record<string, unknown>)) {
+        const normalizedKey = normalizeWorkspaceId(key);
+        if (normalizedKey) out.add(normalizedKey);
+        collectWorkspaceIdsFromAccountsValue(value, out, `accounts ${key}`);
+      }
+    }
+  }
+  collectWorkspaceIdsFromAccountsValue(data.default_account, out, "default_account");
+  collectWorkspaceIdsFromAccountsValue(data.current_account, out, "current_account");
+  return Array.from(out);
+}
+
+async function fetchChatGptAccountsCheckPayload(
+  client: any,
+  accessToken: string,
+): Promise<{ok: boolean; status: number; text: string; payload?: unknown}> {
+  const tokenInfo = summarizeToken(accessToken);
+  const payload = decodeJwtPayload(accessToken);
+  const sessionId = asString(payload.session_id, randomUUID());
+  const response = await client.fetch(`${CHATGPT_BASE_URL}${CHATGPT_ACCOUNTS_CHECK_PATH}`, {
+    method: "GET",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      authorization: `Bearer ${accessToken}`,
+      ...(tokenInfo.accountId ? {"chatgpt-account-id": tokenInfo.accountId} : {}),
+      "oai-device-id": client?.deviceID || randomUUID(),
+      "oai-language": "zh-CN",
+      "oai-session-id": sessionId,
+      "x-openai-target-path": CHATGPT_ACCOUNTS_CHECK_PATH,
+      "x-openai-target-route": "/backend-api/accounts/check/{version}",
+      referer: `${CHATGPT_BASE_URL}/`,
+      origin: CHATGPT_BASE_URL,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  const text = await response.text().catch(() => "");
+  if (!response.ok) return {ok: false, status: response.status, text};
+  try {
+    return {ok: true, status: response.status, text, payload: JSON.parse(text) as unknown};
+  } catch {
+    return {ok: false, status: response.status, text};
+  }
+}
+
+async function refreshVisibleWorkspacesFromAccountsCheck(
+  client: any,
+  task: K12Task,
+  email: EmailRecord | undefined,
+  accessToken: string,
+  label: string,
+): Promise<string[]> {
+  const result = await fetchChatGptAccountsCheckPayload(client, accessToken);
+  if (!result.ok) {
+    appendLog(task, "warn", `${label}: accounts/check 刷新可见 workspace 失败 HTTP ${result.status}: ${result.text.slice(0, 180)}`);
+    return [];
+  }
+  const ids = extractWorkspaceIdsFromAccountsCheck(result.payload);
+  await updateEmailVisibleWorkspaceIds(email, ids, task, "accounts/check");
+  appendLog(task, "info", `${label}: accounts/check 可见 workspace=${ids.length}, target_hits=${countTargetWorkspaceHits(ids, task)}`);
+  return ids;
+}
+
+async function checkK12WorkspaceMembership(client: any, task: K12Task, accessToken: string, workspaceId: string, email?: EmailRecord): Promise<boolean> {
+  const result = await fetchChatGptAccountsCheckPayload(client, accessToken);
+  if (!result.ok) {
+    appendLog(task, "warn", `K12 accounts/check 验证失败 HTTP ${result.status}: ${result.text.slice(0, 180)}`);
+    return false;
+  }
+  if (result.payload === undefined) {
+    appendLog(task, "warn", `K12 accounts/check 响应不是 JSON: ${result.text.slice(0, 180)}`);
+    return false;
+  }
+  const ids = extractWorkspaceIdsFromAccountsCheck(result.payload);
+  await updateEmailVisibleWorkspaceIds(email || emailForTask(task), ids, task, "accounts/check");
+  const workspace = findWorkspaceInAccountsCheck(result.payload, workspaceId);
+  if (workspace || ids.some((item) => sameWorkspaceId(item, workspaceId))) {
+    appendLog(task, "ok", `K12 accounts/check 已确认 workspace ${workspaceId.slice(0, 8)}... 可见`);
+    return true;
+  }
+  appendLog(task, "warn", `K12 accounts/check 未看到 workspace ${workspaceId.slice(0, 8)}...，可能只是 request 成功但尚未成为成员`);
+  return false;
+}
+
+async function selectK12AuthWorkspace(client: any, task: K12Task, workspaceId: string, referer = AUTH_WORKSPACE_URL): Promise<string> {
+  appendLog(task, "info", `auth workspace/select(K12): ${workspaceId}`);
+  await client.fetch(AUTH_WORKSPACE_URL, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      referer: AUTH_BASE_URL,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+  }).catch(() => undefined);
+
+  const response = await client.fetch(AUTH_WORKSPACE_SELECT_URL, {
+    method: "POST",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: AUTH_BASE_URL,
+      referer,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+    body: JSON.stringify({workspace_id: workspaceId}),
+  });
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    throw new Error(`auth workspace/select(K12) workspace_id=${workspaceId} HTTP ${response.status}: ${text.slice(0, 240)}`);
+  }
+  try {
+    const data = JSON.parse(text) as {continue_url?: string; page?: {payload?: {url?: string}}};
+    const nextUrl = String(data.page?.payload?.url || data.continue_url || "");
+    if (!nextUrl) throw new Error(`响应缺少 continue_url: ${text.slice(0, 240)}`);
+    const resolved = new URL(nextUrl, AUTH_BASE_URL).toString();
+    appendLog(task, "info", `auth workspace/select(K12) -> ${safeUrlForLog(resolved)}`);
+    return resolved;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("响应缺少")) throw error;
+    throw new Error(`auth workspace/select(K12) 非 JSON 响应: ${text.slice(0, 240)}`);
+  }
+}
+
+async function followK12WorkspaceSelection(client: any, task: K12Task, nextUrl: string): Promise<void> {
+  if (nextUrl.startsWith(`${CHATGPT_BASE_URL}/api/auth/callback/openai`)) {
+    await finishChatGptCallback(client, nextUrl, task, AUTH_WORKSPACE_URL);
+    return;
+  }
+  if (nextUrl.startsWith(`${CHATGPT_BASE_URL}/`)) {
+    const response = await client.fetch(nextUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: oauthBrowserHeaders(client, {
+        referer: AUTH_WORKSPACE_URL,
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-site",
+      }),
+    });
+    if (!response.ok) throw new Error(`进入 K12 workspace 跳转失败: HTTP ${response.status}`);
+    return;
+  }
+  await continueAuthSteps(client, nextUrl, task, {finishChatGptCallback: true, allowConsent: true});
+}
+
+async function openChatGptAuthEntryForWorkspaceSwitch(client: any, task: K12Task): Promise<string> {
+  appendLog(task, "info", "复用当前 ChatGPT cookie 打开 auth 入口，刷新 workspace/select 会话");
+  await client.fetch(`${CHATGPT_BASE_URL}/`, {
+    method: "GET",
+    redirect: "follow",
+    headers: oauthBrowserHeaders(client, {
+      "accept-encoding": "gzip, deflate, br",
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "none",
+    }),
+  });
+  await ensureChatGptCsrfCookie(client);
+
+  const csrfCookie = typeof client.readCookie === "function"
+    ? await client.readCookie(CHATGPT_BASE_URL, "__Host-next-auth.csrf-token").catch(() => "")
+    : "";
+  const csrfToken = decodeURIComponent(csrfCookie).split("|")[0] || "";
+  if (!csrfToken) throw new Error("刷新 auth 入口失败：缺少 ChatGPT CSRF cookie");
+
+  const deviceId = client?.deviceID
+    || (typeof client.readCookie === "function" ? await client.readCookie(CHATGPT_BASE_URL, "oai-did").catch(() => "") : "")
+    || (typeof client.readCookie === "function" ? await client.readCookie("https://openai.com", "oai-did").catch(() => "") : "")
+    || randomUUID();
+  client.deviceID = deviceId;
+
+  const query = new URLSearchParams({
+    prompt: "login",
+    "ext-oai-did": deviceId,
+    auth_session_logging_id: randomUUID(),
+    "ext-passkey-client-capabilities": "0111",
+    screen_hint: "login_or_signup",
+    login_hint: task.email,
+  });
+  const body = new URLSearchParams({
+    callbackUrl: `${CHATGPT_BASE_URL}/`,
+    csrfToken,
+    json: "true",
+  });
+
+  const signInResponse = await client.fetch(`${CHATGPT_BASE_URL}/api/auth/signin/openai?${query.toString()}`, {
+    method: "POST",
+    redirect: "follow",
+    headers: oauthBrowserHeaders(client, {
+      accept: "*/*",
+      "content-type": "application/x-www-form-urlencoded",
+      origin: CHATGPT_BASE_URL,
+      referer: `${CHATGPT_BASE_URL}/`,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+    body,
+  });
+  if (!signInResponse.ok) {
+    throw new Error(`刷新 auth 入口失败: HTTP ${signInResponse.status}`);
+  }
+  const payload = (await signInResponse.json()) as {url?: string};
+  const authorizeUrl = String(payload.url || "");
+  if (!authorizeUrl) throw new Error(`刷新 auth 入口响应缺少 url: ${JSON.stringify(payload).slice(0, 240)}`);
+
+  const authorizeResponse = await client.fetch(authorizeUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      "accept-encoding": "gzip, deflate, br",
+      referer: `${CHATGPT_BASE_URL}/`,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-site",
+    }),
+  });
+  const location = authorizeResponse.headers.get("location");
+  const nextUrl = location ? new URL(location, authorizeUrl).toString() : (authorizeResponse.url || authorizeUrl);
+  appendLog(task, "info", `auth 入口刷新后 -> ${safeUrlForLog(nextUrl)}`);
+  return nextUrl;
+}
+
+async function runWorkspaceSwitchAuthFlow(client: any, task: K12Task, startUrl: string, workspaceId: string): Promise<void> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop < 12; hop += 1) {
+    if (currentUrl.startsWith(`${CHATGPT_BASE_URL}/api/auth/callback/openai`)) {
+      await finishChatGptCallback(client, currentUrl, task, AUTH_WORKSPACE_URL);
+      return;
+    }
+    if (currentUrl === AUTH_WORKSPACE_URL || currentUrl.startsWith(`${AUTH_WORKSPACE_URL}?`)) {
+      currentUrl = await selectK12AuthWorkspace(client, task, workspaceId, currentUrl);
+      continue;
+    }
+    if (currentUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) {
+      currentUrl = await chooseCurrentAuthAccount(client, task, currentUrl);
+      continue;
+    }
+    if (isAddPhoneUrl(currentUrl)) {
+      throw new Error("切换 K12 workspace 时触发 add-phone，无法仅靠当前 Web session 完成");
+    }
+    if (
+      currentUrl === `${AUTH_BASE_URL}/log-in`
+      || currentUrl.startsWith(`${AUTH_BASE_URL}/log-in`)
+      || currentUrl === `${AUTH_BASE_URL}/email-verification`
+      || currentUrl === AUTH_CREATE_ACCOUNT_PASSWORD_URL
+    ) {
+      throw new Error(`切换 K12 workspace 需要重新登录，当前停在 ${safeUrlForLog(currentUrl)}`);
+    }
+    if (currentUrl.startsWith(AUTH_BASE_URL)) {
+      const response = await client.fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: oauthBrowserHeaders(client, {
+          referer: CHATGPT_BASE_URL,
+          "sec-fetch-dest": "document",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-site": "same-site",
+        }),
+      });
+      const location = response.headers.get("location");
+      if (location) {
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      if (response.url && response.url !== currentUrl) {
+        currentUrl = response.url;
+        continue;
+      }
+    }
+    if (currentUrl.startsWith(CHATGPT_BASE_URL)) {
+      const response = await client.fetch(currentUrl, {
+        method: "GET",
+        redirect: "follow",
+        headers: oauthBrowserHeaders(client, {
+          referer: AUTH_BASE_URL,
+          "sec-fetch-dest": "document",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-site": "same-site",
+        }),
+      });
+      if (!response.ok) throw new Error(`切换 K12 workspace 跳转失败: HTTP ${response.status}`);
+      return;
+    }
+    throw new Error(`切换 K12 workspace 跳转未识别: ${safeUrlForLog(currentUrl)}`);
+  }
+  throw new Error(`切换 K12 workspace 跳转次数过多，最后停在 ${safeUrlForLog(currentUrl)}`);
+}
+
+async function switchToK12WorkspaceAccessToken(client: any, task: K12Task, accessToken: string, workspaceId: string): Promise<string> {
+  if (isAccessTokenForWorkspace(accessToken, workspaceId)) return accessToken;
+
+  appendLog(task, "warn", `当前 Web AT 不是目标 K12 workspace，尝试直接 workspace/select 切到 ${workspaceId.slice(0, 8)}...: ${describeAccessTokenContext(accessToken)}`);
+  try {
+    const nextUrl = await selectK12AuthWorkspace(client, task, workspaceId);
+    await followK12WorkspaceSelection(client, task, nextUrl);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!isInvalidAuthStateError(error)) throw error;
+    appendLog(task, "warn", "当前 auth session 已失效；改为复用 ChatGPT cookie 刷新 auth session 后直接切 K12");
+    const refreshedUrl = await openChatGptAuthEntryForWorkspaceSwitch(client, task);
+    await runWorkspaceSwitchAuthFlow(client, task, refreshedUrl, workspaceId);
+  }
+
+  let latestToken = "";
+  for (let attempt = 1; attempt <= K12_WORKSPACE_SWITCH_TOKEN_RETRIES; attempt += 1) {
+    latestToken = await readChatGptSessionAccessToken(
+      client,
+      task,
+      `workspace/select ${workspaceId.slice(0, 8)}... 后 第 ${attempt}/${K12_WORKSPACE_SWITCH_TOKEN_RETRIES} 次`,
+    );
+    if (isAccessTokenForWorkspace(latestToken, workspaceId)) return latestToken;
+    if (attempt < K12_WORKSPACE_SWITCH_TOKEN_RETRIES) await sleep(1000);
+  }
+  appendLog(task, "warn", `workspace/select 后 session AT 仍不是目标 K12 workspace ${workspaceId.slice(0, 8)}...: ${describeAccessTokenContext(latestToken || accessToken)}`);
+  return latestToken || accessToken;
+}
+
+async function ensureK12AccessTokenForNoRt(client: any, task: K12Task, accessToken: string): Promise<string> {
+  if (isK12AccessToken(accessToken, task)) return accessToken;
+
+  appendLog(task, "warn", `当前 AT 不是 K12 上下文，不能直接 noRT 入库: ${describeAccessTokenContext(accessToken)}`);
+  let latestToken = accessToken;
+  const email = emailForTask(task);
+  await refreshVisibleWorkspacesFromAccountsCheck(client, task, email, latestToken, "K12 noRT fallback 开始");
+  for (const workspaceId of targetK12WorkspaceIds(task)) {
+    const existingOk = hasSuccessfulWorkspaceInvite(task, workspaceId);
+    if (!existingOk) {
+      if (isWorkspaceVisibleInEmailCache(email, workspaceId)) {
+        task.workspaceResults.push({
+          workspaceId,
+          route: task.route,
+          ok: true,
+          status: 200,
+          body: "accounts/check visible; skipped duplicate invite",
+          attempt: 0,
+        });
+        appendLog(task, "ok", `K12 申请阶段: workspace ${workspaceId.slice(0, 8)}... 已在 accounts/check 可见，跳过重复申请`);
+        await persistTasks();
+      } else {
+        const result = await sendK12Invite(task, client, latestToken, workspaceId, task.route);
+        task.workspaceResults.push(result);
+        await persistTasks();
+        if (!result.ok) continue;
+      }
+    }
+    await checkK12WorkspaceMembership(client, task, latestToken, workspaceId, email);
+    latestToken = await switchToK12WorkspaceAccessToken(client, task, latestToken, workspaceId);
+    if (isK12AccessToken(latestToken, task)) return latestToken;
+    appendLog(task, "warn", `K12 请求成功后 session AT 仍不是 K12: ${describeAccessTokenContext(latestToken)}`);
+  }
+
+  throw new Error(
+    `noRT fallback 需要 K12 workspace AT，但当前仍是 ${describeAccessTokenContext(latestToken)}。` +
+    "说明邮箱登录后停在个人/free 账户，未切到 K12 团队 token，已阻止导入不可用账号。",
+  );
+}
+
+function buildSub2ApiCredentialsFromAccessToken(accessToken: string, fallbackEmail: string): Record<string, unknown> {
+  const payload = decodeJwtPayload(accessToken);
+  const auth = jwtAuthObject(payload);
+  const profile = (payload["https://api.openai.com/profile"] || {}) as Record<string, unknown>;
+  const credentials: Record<string, unknown> = {
+    access_token: accessToken,
+    email: asString(profile.email || payload.email, fallbackEmail),
+    chatgpt_account_id: jwtChatGptAccountId(payload),
+    chatgpt_user_id: normalizeChatGptUserId(auth),
+    plan_type: jwtChatGptPlanType(payload),
+    client_id: asString(payload.client_id, "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"),
+  };
+  for (const key of Object.keys(credentials)) {
+    if (!credentials[key]) delete credentials[key];
+  }
+  if (appConfig.requireChatgptAccountId && !credentials.chatgpt_account_id) {
+    throw new Error(`AT 中缺少 chatgpt_account_id: ${credentials.email || fallbackEmail || "(unknown)"}`);
+  }
+  return credentials;
+}
+
+function firstNonEmpty(...values: unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  }
+  return "";
+}
+
+function normalizeTimestampValue(value: unknown): string {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value > 1e11 ? value : value * 1000;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+  }
+  if (typeof value === "string" && value.trim()) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return normalizeTimestampValue(numeric);
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+  }
+  return "";
+}
+
+function epochSecondsFromValue(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const numeric = Number(value);
+  if (Number.isFinite(numeric)) {
+    const seconds = numeric > 1e11 ? numeric / 1000 : numeric;
+    return seconds > 0 ? Math.trunc(seconds) : undefined;
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? Math.trunc(parsed / 1000) : undefined;
+}
+
+function firstPositiveEpochSeconds(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    const seconds = epochSecondsFromValue(value);
+    if (seconds && seconds > 0) return seconds;
+  }
+  return undefined;
+}
+
+function encodeBase64UrlJson(value: unknown): string {
+  return Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+}
+
+function buildSyntheticCodexIdToken(email: string, accountId: string, planType: string, userId: string, expiresAt: string): string {
+  if (!accountId) return "";
+  const now = Math.trunc(Date.now() / 1000);
+  const expires = epochSecondsFromValue(expiresAt) || now + 90 * 24 * 60 * 60;
+  const authInfo: Record<string, unknown> = {chatgpt_account_id: accountId};
+  if (planType) authInfo.chatgpt_plan_type = planType;
+  if (userId) {
+    authInfo.chatgpt_user_id = userId;
+    authInfo.user_id = userId;
+  }
+  const payload: Record<string, unknown> = {
+    iat: now,
+    exp: expires,
+    "https://api.openai.com/auth": authInfo,
+  };
+  if (email) payload.email = email;
+  return `${encodeBase64UrlJson({alg: "none", typ: "JWT", cpa_synthetic: true})}.${encodeBase64UrlJson(payload)}.synthetic`;
+}
+
+function stripJsonUnavailable(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripJsonUnavailable).filter((item) => item !== undefined);
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .map(([key, item]) => [key, stripJsonUnavailable(item)] as const)
+      .filter(([, item]) => item !== undefined);
+    return entries.length ? Object.fromEntries(entries) : undefined;
+  }
+  if (value === undefined || value === null || value === "") return undefined;
+  return value;
+}
+
+function stripUndefinedNull(value: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined && item !== null));
+}
+
+function sanitizeFileToken(value: string, fallback = "account"): string {
+  const text = String(value || fallback)
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+    .replace(/\s+/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return (text || fallback).slice(0, 120);
+}
+
+function resolveJsonOutDir(): string {
+  const configured = asString(appConfig.jsonOutDir) || defaultJsonOutDir;
+  return path.isAbsolute(configured) ? configured : path.join(rootDir, configured);
+}
+
+function buildAccountJsonOutput(
+  task: K12Task,
+  email: EmailRecord,
+  accessToken: string,
+  options: {credentials?: Record<string, unknown>; accountName?: string; source?: string} = {},
+): {format: JsonOutFormat; accountName: string; data: unknown} {
+  const format = normalizeJsonOutFormat(appConfig.jsonOutFormat);
+  const credentials = options.credentials || {};
+  const payload = decodeJwtPayload(accessToken);
+  const auth = (payload["https://api.openai.com/auth"] || {}) as Record<string, unknown>;
+  const profile = (payload["https://api.openai.com/profile"] || {}) as Record<string, unknown>;
+  const inputIdToken = firstNonEmpty(credentials.id_token, credentials.idToken);
+  const idPayload = inputIdToken ? decodeJwtPayload(inputIdToken) : {};
+  const idAuth = (idPayload["https://api.openai.com/auth"] || {}) as Record<string, unknown>;
+
+  const accountId = firstNonEmpty(
+    auth.chatgpt_account_id,
+    credentials.chatgpt_account_id,
+    credentials.chatgptAccountId,
+    idAuth.chatgpt_account_id,
+    idAuth.account_id,
+  );
+  const userId = firstNonEmpty(
+    normalizeChatGptUserId(auth),
+    credentials.chatgpt_user_id,
+    credentials.chatgptUserId,
+    idAuth.chatgpt_user_id,
+    idAuth.user_id,
+  );
+  const outputEmail = firstNonEmpty(
+    profile.email,
+    payload.email,
+    credentials.email,
+    idPayload.email,
+    task.accessTokenEmail,
+    email.email,
+  );
+  const planType = firstNonEmpty(auth.chatgpt_plan_type, credentials.plan_type, credentials.planType, idAuth.chatgpt_plan_type);
+  const expiresAt = firstNonEmpty(
+    normalizeTimestampValue(credentials.expires_at),
+    normalizeTimestampValue(credentials.expiresAt),
+    normalizeTimestampValue(credentials.expired),
+    normalizeTimestampValue(payload.exp),
+    task.accessTokenExpiresAt,
+  );
+  const expiresEpoch = firstPositiveEpochSeconds(credentials.expires_at, credentials.expiresAt, credentials.expired, payload.exp, expiresAt);
+  const idTokenAccountId = firstNonEmpty(idAuth.chatgpt_account_id, idAuth.account_id);
+  const idTokenMatchesAccessToken = !inputIdToken || !accountId || !idTokenAccountId || idTokenAccountId === accountId;
+  const syntheticIdToken = idTokenMatchesAccessToken ? "" : buildSyntheticCodexIdToken(outputEmail, accountId, planType, userId, expiresAt);
+  const idToken = idTokenMatchesAccessToken
+    ? firstNonEmpty(inputIdToken, buildSyntheticCodexIdToken(outputEmail, accountId, planType, userId, expiresAt))
+    : syntheticIdToken;
+  const refreshToken = firstNonEmpty(credentials.refresh_token, credentials.refreshToken);
+  const sessionToken = firstNonEmpty(credentials.session_token, credentials.sessionToken);
+  const clientId = firstNonEmpty(credentials.client_id, credentials.clientId, payload.client_id, "app_X8zY6vW2pQ9tR3dE7nK1jL5gH");
+  const organizationId = firstNonEmpty(credentials.organization_id, credentials.organizationId);
+  const accountName = firstNonEmpty(
+    options.accountName,
+    task.sub2apiAccount,
+    email.sub2apiAccount,
+    outputEmail,
+    accountId,
+    email.email,
+  );
+  const exportedAt = nowIso();
+
+  const sub2apiAccount = stripJsonUnavailable({
+    name: accountName,
+    platform: "openai",
+    type: "oauth",
+    expires_at: expiresEpoch,
+    proxy_key: asString(credentials.proxy_key || credentials.proxyKey),
+    proxy_id: normalizePositiveId(credentials.proxy_id || credentials.proxyId),
+    group_ids: Array.isArray(credentials.group_ids)
+      ? credentials.group_ids.map(normalizePositiveId).filter((id): id is number => Boolean(id))
+      : undefined,
+    auto_pause_on_expired: true,
+    concurrency: appConfig.sub2apiConcurrency,
+    priority: appConfig.sub2apiAccountPriority,
+    rate_multiplier: 1,
+    credentials: {
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      id_token: idToken,
+      session_token: sessionToken,
+      chatgpt_account_id: accountId,
+      chatgpt_user_id: userId,
+      client_id: clientId,
+      email: outputEmail,
+      expires_at: expiresEpoch,
+      organization_id: organizationId,
+      plan_type: planType,
+    },
+    extra: {
+      email: outputEmail,
+      privacy_mode: "training_off",
+      openai_oauth_responses_websockets_v2_enabled: false,
+      openai_oauth_responses_websockets_v2_mode: "off",
+      source: options.source || "gpt-k12",
+      no_rt: task.sub2apiNoRtMode === true || accountName.endsWith("--noRT") || undefined,
+    },
+  });
+
+  if (format === "sub2api") {
+    return {
+      format,
+      accountName,
+      data: {
+        exported_at: exportedAt,
+        proxies: [],
+        accounts: [sub2apiAccount],
+      },
+    };
+  }
+
+  return {
+    format,
+    accountName,
+    data: stripUndefinedNull({
+      type: "codex",
+      account_id: accountId,
+      chatgpt_account_id: accountId,
+      email: outputEmail,
+      name: accountName,
+      plan_type: planType,
+      chatgpt_plan_type: planType,
+      id_token: idToken,
+      id_token_synthetic: idToken.endsWith(".synthetic") || undefined,
+      access_token: accessToken,
+      refresh_token: refreshToken || "",
+      session_token: sessionToken,
+      last_refresh: exportedAt,
+      expired: expiresAt,
+      source: options.source || "gpt-k12",
+    }),
+  };
+}
+
+async function writeAccountJsonFile(
+  task: K12Task,
+  email: EmailRecord,
+  accessToken: string,
+  options: {credentials?: Record<string, unknown>; accountName?: string; source?: string} = {},
+): Promise<void> {
+  if (!accessToken) return;
+  const output = buildAccountJsonOutput(task, email, accessToken, options);
+  const outDir = resolveJsonOutDir();
+  await mkdir(outDir, {recursive: true});
+  const filename = `${output.format}-${sanitizeFileToken(output.accountName || email.email)}.json`;
+  const filePath = path.join(outDir, filename);
+  await writeFile(filePath, `${JSON.stringify(output.data, null, 2)}\n`, "utf8");
+  task.jsonOutFile = filePath;
+  task.jsonOutFormat = output.format;
+  appendLog(task, "ok", `账号 JSON 已写出: ${filePath}`);
+}
+
+async function tryWriteAccountJsonFile(
+  task: K12Task,
+  email: EmailRecord,
+  accessToken: string,
+  options: {credentials?: Record<string, unknown>; accountName?: string; source?: string} = {},
+): Promise<void> {
+  try {
+    await writeAccountJsonFile(task, email, accessToken, options);
+  } catch (error) {
+    appendLog(task, "warn", `账号 JSON 写出失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function pickErrorMessage(payload: unknown, fallback = "unknown error"): string {
+  if (!payload || typeof payload !== "object") return fallback;
+  const record = payload as Record<string, unknown>;
+  const error = record.error && typeof record.error === "object" ? record.error as Record<string, unknown> : null;
+  return asString(error?.message || error?.code || record.detail || record.message || record.error, fallback);
+}
+
+function extractItems(payload: unknown): unknown[] {
+  if (Array.isArray(payload)) return payload;
+  if (!payload || typeof payload !== "object") return [];
+  const record = payload as Record<string, unknown>;
+  for (const key of ["items", "accounts", "data", "records", "list"]) {
+    const value = record[key];
+    if (Array.isArray(value)) return value;
+    if (value && typeof value === "object") {
+      const nested = extractItems(value);
+      if (nested.length) return nested;
+    }
+  }
+  return [];
+}
+
+function unwrapSub2ApiAccount(value: Record<string, unknown>): Record<string, unknown> {
+  const nested = value.account || value.Account;
+  if (nested && typeof nested === "object") return nested as Record<string, unknown>;
+  return value;
+}
+
+function asIdString(value: unknown): string {
+  if (typeof value === "number" && Number.isFinite(value)) return String(Math.trunc(value));
+  if (typeof value === "string") return value.trim();
+  return "";
+}
+
+function sub2ApiAccountId(account: Record<string, unknown>): string {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  return asIdString(unwrapped.id) || asIdString(unwrapped.db_id) || asIdString(unwrapped.account_id);
+}
+
+function sub2ApiAccountName(account: Record<string, unknown>): string {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  return asString(unwrapped.name || unwrapped.account_name);
+}
+
+function sub2ApiAccountCredentials(account: Record<string, unknown>): Record<string, unknown> {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  return (unwrapped.credentials && typeof unwrapped.credentials === "object" ? unwrapped.credentials : {}) as Record<string, unknown>;
+}
+
+function mergeCredentials(existing: Record<string, unknown>, accessToken: string, email: EmailRecord): Record<string, unknown> {
+  const next: Record<string, unknown> = {
+    ...existing,
+    ...buildSub2ApiCredentialsFromAccessToken(accessToken, email.email),
+    access_token: accessToken,
+  };
+  for (const key of Object.keys(next)) {
+    if (next[key] === undefined || next[key] === null || next[key] === "") delete next[key];
+  }
+  return next;
+}
+
+function expectedSub2ApiAccountNames(email: EmailRecord, groupName = appConfig.sub2apiGroupName || "k12"): string[] {
+  const primaryGroupName = primarySub2ApiGroupName(groupName);
+  return Array.from(new Set([
+    asString(email.sub2apiAccount),
+    `${email.email}---${primaryGroupName}`,
+    `${email.email}--noRT`,
+  ].filter(Boolean)));
+}
+
+function findAccountByNames(accounts: unknown[], names: string[]): Record<string, unknown> | null {
+  const normalizedNames = new Set(names.map((item) => item.toLowerCase()));
+  for (const item of accounts) {
+    if (!item || typeof item !== "object") continue;
+    const account = unwrapSub2ApiAccount(item as Record<string, unknown>);
+    if (normalizedNames.has(sub2ApiAccountName(account).toLowerCase())) return account;
+  }
+  return null;
+}
+
+function normalizeSub2ApiOrigin(rawUrl: string): string {
+  const normalized = asString(rawUrl).replace(/\/+$/, "");
+  if (!normalized) throw new Error("Sub2API 地址为空");
+  return new URL(normalized).origin;
+}
+
+async function requestSub2ApiJson(
+  origin: string,
+  pathname: string,
+  options: {method?: string; token?: string; body?: unknown; timeoutMs?: number; accept?: string} = {},
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1000, options.timeoutMs ?? 30000));
+  try {
+    const response = await fetch(`${origin}${pathname}`, {
+      method: options.method ?? "GET",
+      headers: {
+        Accept: options.accept || "application/json",
+        "Content-Type": "application/json",
+        ...(options.token ? {Authorization: `Bearer ${options.token}`} : {}),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let payload: unknown = null;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = {raw: text};
+    }
+    if (payload && typeof payload === "object" && "code" in payload) {
+      const record = payload as Record<string, unknown>;
+      if (Number(record.code) === 0) return record.data;
+      const message = asString(record.message || record.detail || record.error || record.reason, JSON.stringify(payload).slice(0, 300));
+      throw new Error(`Sub2API ${pathname} 失败: ${message}`);
+    }
+    if (!response.ok) {
+      throw new Error(`Sub2API ${pathname} HTTP ${response.status}: ${JSON.stringify(payload).slice(0, 300)}`);
+    }
+    return payload;
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error(`Sub2API 请求超时: ${pathname}`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function loginSub2ApiAdmin(): Promise<{origin: string; token: string}> {
+  if (!appConfig.sub2apiUrl || !appConfig.sub2apiEmail || !appConfig.sub2apiPassword) {
+    throw new Error("Sub2API 配置不完整：地址、账号、密码均不能为空");
+  }
+  const origin = normalizeSub2ApiOrigin(appConfig.sub2apiUrl);
+  const loginData = (await requestSub2ApiJson(origin, "/api/v1/auth/login", {
+    method: "POST",
+    body: {email: appConfig.sub2apiEmail, password: appConfig.sub2apiPassword},
+  })) as Record<string, unknown>;
+  const token = asString(loginData.access_token || loginData.accessToken);
+  if (!token) throw new Error("Sub2API 登录响应缺少 access_token");
+  return {origin, token};
+}
+
+interface Sub2ApiGroupSelection {
+  id: number;
+  name: string;
+}
+
+interface Sub2ApiProxySelection {
+  id: number;
+  name: string;
+  proxyKey: string;
+  raw: Record<string, unknown>;
+}
+
+async function resolveSub2ApiGroups(
+  origin: string,
+  adminToken: string,
+  groupNames: string[],
+): Promise<Sub2ApiGroupSelection[]> {
+  const targetNames = parseSub2ApiGroupNames(groupNames);
+  const groupsData = await requestSub2ApiJson(origin, "/api/v1/admin/groups/all", {token: adminToken});
+  const groups = Array.isArray(groupsData) ? groupsData : extractItems(groupsData);
+  const matched: Sub2ApiGroupSelection[] = [];
+  const missing: string[] = [];
+
+  for (const groupName of targetNames) {
+    const found = groups.find((item) => {
+      const record = item as Record<string, unknown>;
+      const name = asString(record.name).toLowerCase();
+      const platform = asString(record.platform).toLowerCase();
+      return name === groupName.toLowerCase() && (!platform || platform === "openai");
+    }) as Record<string, unknown> | undefined;
+    const id = normalizePositiveId(found?.id);
+    if (found && id) matched.push({id, name: asString(found.name, groupName)});
+    else missing.push(groupName);
+  }
+
+  if (missing.length) {
+    throw new Error(`Sub2API 未找到 openai 分组: ${missing.join(", ")}`);
+  }
+  return matched;
+}
+
+function formatSub2ApiGroups(groups: Sub2ApiGroupSelection[]): string {
+  return groups.map((group) => `${group.name}#${group.id}`).join(", ");
+}
+
+async function resolveSub2ApiProxy(
+  origin: string,
+  adminToken: string,
+  preference = appConfig.sub2apiProxyName,
+): Promise<Sub2ApiProxySelection | undefined> {
+  const target = asString(preference);
+  if (!target) return undefined;
+  const preferredId = normalizePositiveId(target);
+  const proxiesData = await requestSub2ApiJson(origin, "/api/v1/admin/proxies/all?with_count=true", {token: adminToken});
+  const proxies = Array.isArray(proxiesData) ? proxiesData : extractItems(proxiesData);
+  const active = proxies
+    .map((item) => item as Record<string, unknown>)
+    .filter((record) => {
+      const status = asString(record.status).toLowerCase();
+      return normalizePositiveId(record.id) && (!status || status === "active");
+    });
+  const found = preferredId
+    ? active.find((record) => normalizePositiveId(record.id) === preferredId)
+    : active.find((record) => {
+      const name = asString(record.name).toLowerCase();
+      const proxyKey = asString(record.proxy_key || record.proxyKey || record.key).toLowerCase();
+      return name === target.toLowerCase() || proxyKey === target.toLowerCase();
+    });
+
+  if (!found) {
+    const sample = active
+      .slice(0, 8)
+      .map((record) => `${asString(record.name, "(unnamed)")}#${String(record.id ?? "")}`)
+      .join(", ");
+    throw new Error(`Sub2API IP管理未匹配: ${target}; 可用: ${sample || "无"}`);
+  }
+
+  const id = normalizePositiveId(found.id);
+  if (!id) throw new Error(`Sub2API IP管理 ID 无效: ${target}`);
+  return {
+    id,
+    name: asString(found.name, `proxy-${id}`),
+    proxyKey: asString(found.proxy_key || found.proxyKey || found.key),
+    raw: found,
+  };
+}
+
+function formatSub2ApiProxy(proxy?: Sub2ApiProxySelection): string {
+  return proxy ? `${proxy.name}#${proxy.id}` : "";
+}
+
+async function findSub2ApiAccountByName(
+  origin: string,
+  adminToken: string,
+  names: string[],
+): Promise<Record<string, unknown> | null> {
+  const uniqueNames = Array.from(new Set(names.map((item) => item.trim()).filter(Boolean)));
+  for (const name of uniqueNames) {
+    const data = await requestSub2ApiJson(
+      origin,
+      `/api/v1/admin/accounts?page=1&page_size=20&platform=openai&type=oauth&search=${encodeURIComponent(name)}`,
+      {token: adminToken},
+    );
+    const found = findAccountByNames(extractItems(data), uniqueNames);
+    if (found) return found;
+  }
+  return null;
+}
+
+function buildQueryString(params: Record<string, string | number | boolean | undefined>): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === "") continue;
+    query.set(key, String(value));
+  }
+  return query.toString();
+}
+
+function sub2ApiAccountGroupIds(account: Record<string, unknown>): number[] {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  const ids = new Set<number>();
+  const add = (value: unknown) => {
+    const id = normalizePositiveId(value);
+    if (id) ids.add(id);
+  };
+  add(unwrapped.group_id);
+  add(unwrapped.groupId);
+  if (unwrapped.group && typeof unwrapped.group === "object") {
+    add((unwrapped.group as Record<string, unknown>).id);
+  }
+  if (Array.isArray(unwrapped.group_ids)) unwrapped.group_ids.forEach(add);
+  if (Array.isArray(unwrapped.groupIds)) unwrapped.groupIds.forEach(add);
+  for (const key of ["groups", "account_groups", "accountGroups"]) {
+    const value = unwrapped[key];
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (item && typeof item === "object") {
+        const record = item as Record<string, unknown>;
+        add(record.id);
+        add(record.group_id);
+        add(record.groupId);
+      } else {
+        add(item);
+      }
+    }
+  }
+  return [...ids];
+}
+
+function sub2ApiAccountGroupNames(account: Record<string, unknown>): string[] {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  const names = new Set<string>();
+  const add = (value: unknown) => {
+    const name = asString(value).toLowerCase();
+    if (name) names.add(name);
+  };
+  add(unwrapped.group_name);
+  add(unwrapped.groupName);
+  if (unwrapped.group && typeof unwrapped.group === "object") {
+    add((unwrapped.group as Record<string, unknown>).name);
+  }
+  if (Array.isArray(unwrapped.group_names)) unwrapped.group_names.forEach(add);
+  if (Array.isArray(unwrapped.groupNames)) unwrapped.groupNames.forEach(add);
+  for (const key of ["groups", "account_groups", "accountGroups"]) {
+    const value = unwrapped[key];
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (item && typeof item === "object") {
+        const record = item as Record<string, unknown>;
+        add(record.name);
+        add(record.group_name);
+        add(record.groupName);
+      }
+    }
+  }
+  return [...names];
+}
+
+function sub2ApiAccountHasGroupFields(account: Record<string, unknown>): boolean {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  return [
+    "group_id",
+    "groupId",
+    "group",
+    "group_ids",
+    "groupIds",
+    "group_name",
+    "groupName",
+    "group_names",
+    "groupNames",
+    "groups",
+    "account_groups",
+    "accountGroups",
+  ].some((key) => unwrapped[key] !== undefined);
+}
+
+function sub2ApiAccountMatchesGroup(account: Record<string, unknown>, group: Sub2ApiGroupSelection): boolean {
+  const ids = sub2ApiAccountGroupIds(account);
+  if (ids.includes(group.id)) return true;
+  const names = sub2ApiAccountGroupNames(account);
+  return names.includes(group.name.toLowerCase());
+}
+
+async function listSub2ApiAccountsPage(
+  origin: string,
+  adminToken: string,
+  page: number,
+  pageSize: number,
+  groupId?: number,
+): Promise<unknown[]> {
+  const query = buildQueryString({
+    page,
+    page_size: pageSize,
+    platform: "openai",
+    type: "oauth",
+    group_id: groupId,
+  });
+  const data = await requestSub2ApiJson(origin, `/api/v1/admin/accounts?${query}`, {token: adminToken, timeoutMs: 60000});
+  return extractItems(data);
+}
+
+async function listSub2ApiAccountsForGroup(
+  origin: string,
+  adminToken: string,
+  group: Sub2ApiGroupSelection,
+): Promise<{accounts: Record<string, unknown>[]; matchedAccounts: Record<string, unknown>[]}> {
+  const pageSize = 200;
+  const maxPages = 50;
+  const loadPages = async (groupId?: number): Promise<Record<string, unknown>[]> => {
+    const out: Record<string, unknown>[] = [];
+    for (let page = 1; page <= maxPages; page += 1) {
+      const pageItems = await listSub2ApiAccountsPage(origin, adminToken, page, pageSize, groupId);
+      const records = pageItems
+        .filter((item) => item && typeof item === "object")
+        .map((item) => unwrapSub2ApiAccount(item as Record<string, unknown>));
+      out.push(...records);
+      if (pageItems.length < pageSize) break;
+    }
+    return out;
+  };
+
+  try {
+    const accounts = await loadPages(group.id);
+    const hasGroupFields = accounts.some(sub2ApiAccountHasGroupFields);
+    return {
+      accounts,
+      matchedAccounts: hasGroupFields ? accounts.filter((account) => sub2ApiAccountMatchesGroup(account, group)) : accounts,
+    };
+  } catch (error) {
+    const accounts = await loadPages();
+    if (!accounts.some(sub2ApiAccountHasGroupFields)) {
+      throw new Error(`Sub2API 账号列表缺少分组字段，无法确认分组 ${group.name}#${group.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return {
+      accounts,
+      matchedAccounts: accounts.filter((account) => sub2ApiAccountMatchesGroup(account, group)),
+    };
+  }
+}
+
+function credentialExpiryMs(value: unknown): number {
+  if (value === undefined || value === null || value === "") return 0;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value > 100000000000 ? value : value * 1000;
+  }
+  const text = String(value).trim();
+  if (!text) return 0;
+  if (/^\d+$/.test(text)) {
+    const numeric = Number(text);
+    return numeric > 100000000000 ? numeric : numeric * 1000;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function sub2ApiAccountIsNormal(account: Record<string, unknown>): boolean {
+  const unwrapped = unwrapSub2ApiAccount(account);
+  const status = asString(unwrapped.status || unwrapped.state || unwrapped.account_status).toLowerCase();
+  const unhealthyStatuses = new Set([
+    "disabled",
+    "disable",
+    "inactive",
+    "paused",
+    "pause",
+    "banned",
+    "deleted",
+    "removed",
+    "expired",
+    "error",
+    "failed",
+    "suspended",
+    "invalid",
+  ]);
+  if (status && unhealthyStatuses.has(status)) return false;
+  for (const key of ["disabled", "is_disabled", "paused", "is_paused", "deleted", "is_deleted", "banned", "is_banned", "expired", "is_expired"]) {
+    if (asBoolean(unwrapped[key], false)) return false;
+  }
+  for (const key of ["enabled", "is_enabled", "active", "is_active"]) {
+    if (unwrapped[key] !== undefined && !asBoolean(unwrapped[key], true)) return false;
+  }
+  if (unwrapped.deleted_at || unwrapped.deletedAt) return false;
+
+  const credentials = sub2ApiAccountCredentials(unwrapped);
+  const hasRefreshToken = Boolean(asString(credentials.refresh_token || credentials.refreshToken));
+  const hasAccessToken = Boolean(extractAccessTokenFromCredentials(credentials));
+  const expiresAt = credentialExpiryMs(
+    credentials.expires_at
+      || credentials.expiresAt
+      || credentials.expired
+      || unwrapped.expires_at
+      || unwrapped.expiresAt,
+  );
+  if (hasAccessToken && !hasRefreshToken && expiresAt && expiresAt <= Date.now() + 60_000) return false;
+  return true;
+}
+
+function pendingSub2ApiRefillTaskCount(groupName: string): number {
+  const target = primarySub2ApiGroupName(groupName).toLowerCase();
+  return tasks.filter((task) => (
+    (task.status === "queued" || task.status === "running")
+    && task.runSub2Api
+    && primarySub2ApiGroupName(task.sub2apiGroupName || appConfig.sub2apiGroupName).toLowerCase() === target
+  )).length;
+}
+
+function availableRefillEmails(): EmailRecord[] {
+  if (appConfig.smsBowerMailEnabled) {
+    return Array.from({length: Math.max(1, appConfig.sub2apiRefillEmailCount)}, (_, index) => ({
+      id: `${appConfig.gmailMailProvider}_available_${index}`,
+      email: `${appConfig.gmailMailProvider}-dynamic-${index}@gmail.com`,
+      password: "",
+      mailboxUrl: "",
+      raw: "",
+      status: "free" as EmailStatus,
+      importedAt: nowIso(),
+      updatedAt: nowIso(),
+    }));
+  }
+  return emails.filter((email) => email.status === "free" && !hasActiveTask(email.id));
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({length: Math.max(1, Math.min(limit, items.length || 1))}, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current], current);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function appendSub2ApiRefillHistory(entry: Sub2ApiRefillHistoryEntry): Promise<void> {
+  sub2apiRefillHistory.unshift(entry);
+  if (sub2apiRefillHistory.length > 200) sub2apiRefillHistory = sub2apiRefillHistory.slice(0, 200);
+  await persistSub2ApiRefillHistory();
+}
+
+function sub2ApiRefillStatus(): Record<string, unknown> {
+  return {
+    enabled: appConfig?.sub2apiAutoRefillEnabled === true,
+    running: sub2apiRefillRunning,
+    nextCheckAt: sub2apiRefillNextCheckAt,
+    lastCheckedAt: sub2apiRefillLastCheckedAt,
+    lastError: sub2apiRefillLastError,
+    lastResult: sub2apiRefillLastResult,
+    history: sub2apiRefillHistory.slice(0, 50),
+  };
+}
+
+function updateSub2ApiRefillNextCheck(): void {
+  sub2apiRefillNextCheckAt = appConfig?.sub2apiAutoRefillEnabled
+    ? new Date(Date.now() + Math.max(10000, appConfig.sub2apiRefillIntervalMs)).toISOString()
+    : "";
+}
+
+function configureSub2ApiRefillTimer(): void {
+  if (sub2apiRefillTimer) {
+    clearInterval(sub2apiRefillTimer);
+    sub2apiRefillTimer = undefined;
+  }
+  if (!appConfig?.sub2apiAutoRefillEnabled) {
+    sub2apiRefillNextCheckAt = "";
+    return;
+  }
+  const intervalMs = Math.max(10000, appConfig.sub2apiRefillIntervalMs);
+  updateSub2ApiRefillNextCheck();
+  sub2apiRefillTimer = setInterval(() => {
+    updateSub2ApiRefillNextCheck();
+    if (sub2apiRefillRunning) return;
+    void runSub2ApiRefill("timer").catch((error) => {
+      sub2apiRefillLastError = error instanceof Error ? error.message : String(error);
+      console.error(`[sub2api-refill] ${sub2apiRefillLastError}`);
+    });
+  }, intervalMs);
+}
+
+async function runSub2ApiRefill(source: "manual" | "timer"): Promise<Sub2ApiRefillResult> {
+  if (sub2apiRefillRunning) {
+    throw new Error("Sub2API 补号检测正在运行，请稍后再试");
+  }
+  sub2apiRefillRunning = true;
+  sub2apiRefillLastCheckedAt = nowIso();
+  sub2apiRefillLastError = "";
+  try {
+    await reconcileAndPersistEmailStatuses();
+    const groupName = primarySub2ApiGroupName(appConfig.sub2apiRefillGroupName || appConfig.sub2apiGroupName || "k12");
+    const threshold = Math.max(0, appConfig.sub2apiRefillThreshold);
+    const refillEmailCount = Math.max(1, appConfig.sub2apiRefillEmailCount);
+    const deepCheckEnabled = appConfig.sub2apiRefillDeepCheckEnabled === true;
+    const {origin, token: adminToken} = await loginSub2ApiAdmin();
+    const [group] = await resolveSub2ApiGroups(origin, adminToken, [groupName]);
+    if (!group) throw new Error(`Sub2API 未找到补号分组: ${groupName}`);
+
+    const listed = await listSub2ApiAccountsForGroup(origin, adminToken, group);
+    const basicNormalAccounts = listed.matchedAccounts.filter(sub2ApiAccountIsNormal);
+    let normalAccounts = basicNormalAccounts.length;
+    let deepChecked = 0;
+    let deepOk = 0;
+    let deepFailed = 0;
+    const samples: string[] = [];
+    if (deepCheckEnabled && basicNormalAccounts.length) {
+      const deepResults = await mapWithConcurrency(
+        basicNormalAccounts,
+        Math.max(1, Math.min(appConfig.sub2apiConcurrency || 1, 5)),
+        async (account) => {
+          const accountName = sub2ApiAccountName(account) || "(unnamed)";
+          const accountId = sub2ApiAccountId(account);
+          const accessToken = extractAccessTokenFromCredentials(sub2ApiAccountCredentials(account));
+          const result = accountId
+            ? await testSub2ApiAccountLiveness(origin, adminToken, accountId)
+            : accessToken
+              ? await testOpenAiAccessToken(accessToken)
+              : {ok: false, status: 0, message: "Sub2API 账号缺少 id 且 credentials 缺少 access_token", latencyMs: 0};
+          return {accountName, result};
+        },
+      );
+      deepChecked = deepResults.length;
+      deepOk = deepResults.filter((item) => item.result.ok).length;
+      deepFailed = deepResults.length - deepOk;
+      normalAccounts = deepOk;
+      for (const item of deepResults) {
+        if (item.result.ok || samples.length >= 10) continue;
+        samples.push(`${item.accountName}: ${item.result.message}`);
+      }
+    }
+    const pendingTasks = pendingSub2ApiRefillTaskCount(group.name);
+    const availableEmails = availableRefillEmails().length;
+    const shouldRefill = normalAccounts < threshold;
+    const desiredCreate = shouldRefill ? Math.max(0, Math.min(refillEmailCount - pendingTasks, availableEmails)) : 0;
+    let createdTasks = 0;
+    let skippedRunning = 0;
+    let missing = 0;
+
+    if (desiredCreate > 0) {
+      const created = await createTasks({
+        count: desiredCreate,
+        workspaceIds: appConfig.workspaceIds,
+        route: appConfig.route,
+        runWorkspaceJoin: appConfig.runWorkspaceJoin,
+        runSub2Api: true,
+        sub2apiNoRtMode: appConfig.sub2apiNoRtMode,
+        sub2apiGroupName: group.name,
+      });
+      createdTasks = created.created.length;
+      skippedRunning = created.skippedRunning;
+      missing = created.missing;
+    }
+
+    let message = `分组 ${group.name} 正常账号 ${normalAccounts}/${threshold}`;
+    if (deepCheckEnabled) {
+      message += `，深度测活 ${deepOk}/${deepChecked}`;
+    }
+    if (!shouldRefill) {
+      message += "，未低于预警线";
+    } else if (createdTasks > 0) {
+      message += `，已创建补号任务 ${createdTasks} 个`;
+    } else if (pendingTasks >= refillEmailCount) {
+      message += `，已有补号任务 ${pendingTasks} 个在队列/运行中，本轮不重复创建`;
+    } else if (!availableEmails) {
+      message += "，但没有空闲邮箱可补";
+    } else {
+      message += "，未创建新任务";
+    }
+
+    const result: Sub2ApiRefillResult = {
+      checkedAt: sub2apiRefillLastCheckedAt,
+      source,
+      groupName: group.name,
+      groupLabel: `${group.name}#${group.id}`,
+      threshold,
+      refillEmailCount,
+      deepCheckEnabled,
+      totalAccounts: listed.accounts.length,
+      matchedAccounts: listed.matchedAccounts.length,
+      basicNormalAccounts: basicNormalAccounts.length,
+      normalAccounts,
+      deepChecked,
+      deepOk,
+      deepFailed,
+      pendingTasks,
+      availableEmails,
+      shouldRefill,
+      createdTasks,
+      skippedRunning,
+      missing,
+      message,
+      samples,
+    };
+    sub2apiRefillLastResult = result;
+    await appendSub2ApiRefillHistory({
+      id: `refill_${Date.now()}_${randomUUID().slice(0, 8)}`,
+      ok: true,
+      ...result,
+    });
+    return result;
+  } catch (error) {
+    sub2apiRefillLastError = error instanceof Error ? error.message : String(error);
+    await appendSub2ApiRefillHistory({
+      id: `refill_${Date.now()}_${randomUUID().slice(0, 8)}`,
+      checkedAt: sub2apiRefillLastCheckedAt || nowIso(),
+      source,
+      ok: false,
+      groupName: primarySub2ApiGroupName(appConfig.sub2apiRefillGroupName || appConfig.sub2apiGroupName || "k12"),
+      threshold: Math.max(0, appConfig.sub2apiRefillThreshold),
+      refillEmailCount: Math.max(1, appConfig.sub2apiRefillEmailCount),
+      deepCheckEnabled: appConfig.sub2apiRefillDeepCheckEnabled === true,
+      message: `补号检测失败：${sub2apiRefillLastError}`,
+      error: sub2apiRefillLastError,
+      samples: [sub2apiRefillLastError],
+    });
+    throw error;
+  } finally {
+    sub2apiRefillRunning = false;
+    updateSub2ApiRefillNextCheck();
+  }
+}
+
+async function testOpenAiAccessToken(accessToken: string, model = DEFAULT_AT_LIVENESS_MODEL): Promise<{ok: boolean; status: number; message: string; latencyMs: number; banned?: boolean}> {
+  const tokenInfo = summarizeToken(accessToken);
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+  try {
+    const response = await undiciFetch(CHATGPT_CODEX_RESPONSES_URL, {
+      method: "POST",
+      ...buildDownloadFetchOptions(),
+      headers: {
+        Accept: "text/event-stream, application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
+        "OpenAI-Beta": "responses=experimental",
+        originator: "opencode",
+        ...(tokenInfo.accountId ? {"chatgpt-account-id": tokenInfo.accountId} : {}),
+      },
+      body: JSON.stringify({
+        model,
+        input: [{
+          role: "user",
+          content: [{type: "input_text", text: "hi"}],
+        }],
+        instructions: "You are a helpful assistant.",
+        stream: true,
+        store: false,
+      }),
+      signal: controller.signal,
+    });
+    const text = await response.text().catch(() => "");
+    const parsed = (() => {
+      try {
+        return text ? JSON.parse(text) : null;
+      } catch {
+        return null;
+      }
+    })();
+    const latencyMs = Date.now() - startedAt;
+    if (response.ok) {
+      return {ok: true, status: response.status, message: `AT 存活: HTTP ${response.status} / ${latencyMs}ms`, latencyMs};
+    }
+    const reason = pickErrorMessage(parsed, text.slice(0, 240) || `HTTP ${response.status}`);
+    const message = `AT 失效/不可用: HTTP ${response.status}: ${reason}`;
+    return {ok: false, status: response.status, message, latencyMs, banned: isOpenAiAccountBannedMessage(`${reason}\n${text}`)};
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    if (error instanceof Error && error.name === "AbortError") {
+      return {ok: false, status: 0, message: "AT 测活超时", latencyMs};
+    }
+    const message = `AT 测活失败: ${error instanceof Error ? error.message : String(error)}`;
+    return {ok: false, status: 0, message, latencyMs, banned: isOpenAiAccountBannedMessage(message)};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function testSub2ApiAccountLiveness(
+  origin: string,
+  adminToken: string,
+  accountId: string,
+  model = DEFAULT_AT_LIVENESS_MODEL,
+): Promise<{ok: boolean; status: number; message: string; latencyMs: number}> {
+  const startedAt = Date.now();
+  try {
+    const data = await requestSub2ApiJson(origin, `/api/v1/admin/accounts/${encodeURIComponent(accountId)}/test`, {
+      method: "POST",
+      token: adminToken,
+      body: {model_id: model, prompt: ""},
+      timeoutMs: 60000,
+      accept: "text/event-stream, application/json",
+    });
+    const raw = typeof data === "string"
+      ? data
+      : data && typeof data === "object" && typeof (data as Record<string, unknown>).raw === "string"
+        ? String((data as Record<string, unknown>).raw)
+        : JSON.stringify(data || "");
+    const lower = raw.toLowerCase();
+    const latencyMs = Date.now() - startedAt;
+    if (lower.includes("\"type\":\"error\"") || lower.includes("\"success\":false")) {
+      return {ok: false, status: 0, message: `Sub2API 测活失败: ${raw.slice(0, 240)}`, latencyMs};
+    }
+    return {ok: true, status: 200, message: `Sub2API 测活通过 / ${latencyMs}ms`, latencyMs};
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    return {ok: false, status: 0, message: `Sub2API 测活失败: ${error instanceof Error ? error.message : String(error)}`, latencyMs};
+  }
+}
+
+async function checkSub2ApiAccessTokens(body: Record<string, unknown>): Promise<{
+  items: Array<{
+    emailId: string;
+    email: string;
+    accountName: string;
+    accountId: string;
+    ok: boolean;
+    status: number;
+    message: string;
+    latencyMs: number;
+  }>;
+  ok: number;
+  failed: number;
+  missing: number;
+  skippedRunning: number;
+}> {
+  const requestedEmailIds = Array.isArray(body.emailIds)
+    ? body.emailIds.map((item) => String(item)).filter(Boolean)
+    : [];
+  const requested = new Set(requestedEmailIds);
+  const existingIds = new Set(emails.map((item) => item.id));
+  const missing = requestedEmailIds.filter((id) => !existingIds.has(id)).length;
+  const selectedEmails = emails.filter((item) => requested.has(item.id));
+  const sub2apiGroupName = asString(body.sub2apiGroupName, appConfig.sub2apiGroupName) || "k12";
+  const items: Array<{
+    emailId: string;
+    email: string;
+    accountName: string;
+    accountId: string;
+    ok: boolean;
+    status: number;
+    message: string;
+    latencyMs: number;
+  }> = [];
+  let skippedRunning = 0;
+  let changedEmails = false;
+
+  const {origin, token: adminToken} = await loginSub2ApiAdmin();
+
+  for (const email of selectedEmails) {
+    if (email.status === "running" || email.status === "banned" || hasActiveTask(email.id)) {
+      skippedRunning += 1;
+      continue;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const names = expectedSub2ApiAccountNames(email, sub2apiGroupName);
+      const account = await findSub2ApiAccountByName(origin, adminToken, names);
+      if (!account) {
+        const message = `Sub2API 未找到账号: ${names.join(" / ")}`;
+        items.push({
+          emailId: email.id,
+          email: email.email,
+          accountName: "",
+          accountId: "",
+          ok: false,
+          status: 404,
+          message,
+          latencyMs: Date.now() - startedAt,
+        });
+        continue;
+      }
+
+      const accountId = sub2ApiAccountId(account);
+      const accountName = sub2ApiAccountName(account);
+      if (accountName && email.sub2apiAccount !== accountName) {
+        email.sub2apiAccount = accountName;
+        email.updatedAt = nowIso();
+        changedEmails = true;
+      }
+      if (!accountId) {
+        items.push({
+          emailId: email.id,
+          email: email.email,
+          accountName,
+          accountId: "",
+          ok: false,
+          status: 0,
+          message: `Sub2API 账号缺少 id: ${accountName || "(unknown)"}`,
+          latencyMs: Date.now() - startedAt,
+        });
+        continue;
+      }
+
+      const accessToken = extractAccessTokenFromCredentials(sub2ApiAccountCredentials(account));
+      const result = accessToken
+        ? await testOpenAiAccessToken(accessToken)
+        : await testSub2ApiAccountLiveness(origin, adminToken, accountId);
+      items.push({
+        emailId: email.id,
+        email: email.email,
+        accountName,
+        accountId,
+        ok: result.ok,
+        status: result.status,
+        message: result.message,
+        latencyMs: result.latencyMs,
+      });
+    } catch (error) {
+      items.push({
+        emailId: email.id,
+        email: email.email,
+        accountName: "",
+        accountId: "",
+        ok: false,
+        status: 0,
+        message: error instanceof Error ? error.message : String(error),
+        latencyMs: Date.now() - startedAt,
+      });
+    }
+  }
+
+  if (changedEmails) await persistEmails();
+  return {
+    items,
+    ok: items.filter((item) => item.ok).length,
+    failed: items.filter((item) => !item.ok).length,
+    missing,
+    skippedRunning,
+  };
+}
+
+async function checkTaskAccessToken(task: K12Task): Promise<{
+  task: Record<string, unknown>;
+  email?: Record<string, unknown>;
+  result: {ok: boolean; status: number; message: string; latencyMs: number; banned?: boolean};
+  repairTask?: Record<string, unknown>;
+}> {
+  return checkTaskAccessTokenWithOptions(task, {autoRepair: true});
+}
+
+function isInactiveAccessTokenResult(result: {ok: boolean; status: number; message: string; banned?: boolean}): boolean {
+  if (result.ok) return false;
+  if (result.banned) return true;
+  if (result.status === 401 || result.status === 403) return true;
+  return /unauthorized|invalid[_ -]?token|token.*expired|access.*denied|account.*(?:deactivated|disabled|suspended|banned)|封号|停用|被封禁/i.test(result.message);
+}
+
+function recordTaskAccessTokenLiveness(
+  task: K12Task,
+  result: {ok: boolean; status: number; message: string; banned?: boolean} | null,
+  fallback: "unknown" | "error" = "error",
+): void {
+  if (!result) {
+    task.accessTokenLiveness = fallback;
+    task.accessTokenLivenessStatus = 0;
+    task.accessTokenLivenessMessage = fallback === "unknown" ? "" : "未完成测活";
+  } else {
+    task.accessTokenLiveness = result.banned
+      ? "banned"
+      : result.ok
+        ? "alive"
+        : isInactiveAccessTokenResult(result)
+          ? "inactive"
+          : "error";
+    task.accessTokenLivenessStatus = result.status;
+    task.accessTokenLivenessMessage = result.message;
+  }
+  task.accessTokenLivenessCheckedAt = nowIso();
+}
+
+async function checkTaskAccessTokenWithOptions(
+  task: K12Task,
+  options: {autoRepair?: boolean} = {},
+): Promise<{
+  task: Record<string, unknown>;
+  email?: Record<string, unknown>;
+  result: {ok: boolean; status: number; message: string; latencyMs: number; banned?: boolean};
+  repairTask?: Record<string, unknown>;
+}> {
+  if (task.status === "queued" || task.status === "running") {
+    throw new Error("任务正在运行/排队中，不能测活");
+  }
+  const email = emails.find((item) => item.id === task.emailId);
+  if (!email) throw new Error("邮箱记录不存在");
+  if (email.status === "banned") throw new Error("该邮箱已标记封号，不再测活/修复");
+
+  if (!task.accessToken && appConfig.tokenOut) {
+    if (await hydrateTaskAccessTokensFromTokenOut()) await persistTasks();
+  }
+  if (!task.accessToken) {
+    throw new Error("该任务没有保存完整 AT，无法测活；需要先重新跑一次获取 AT");
+  }
+
+  appendLog(task, "info", "开始使用任务保存的 AT 测活");
+  const result = await testOpenAiAccessToken(task.accessToken);
+  recordTaskAccessTokenLiveness(task, result);
+  appendLog(task, result.ok ? "ok" : "warn", `任务 AT 测活: ${result.message}`);
+
+  let repairTask: K12Task | undefined;
+  if (result.banned) {
+    markEmailBanned(email, "GPT 账号已被 OpenAI 停用/封禁，停止继续获取 AT", task);
+  } else if (options.autoRepair !== false && !result.ok && result.status === 401) {
+    appendLog(task, "warn", "AT 返回 401，自动创建 AT 修复任务");
+    const created = createAtRepairTasks({
+      emailIds: [task.emailId],
+      sub2apiGroupName: task.sub2apiGroupName || appConfig.sub2apiGroupName || "k12",
+    });
+    repairTask = created.created[0];
+    if (!repairTask && created.skippedRunning) {
+      appendLog(task, "warn", "AT 修复任务未创建：该邮箱已有运行中任务");
+    }
+  } else if (!result.ok) {
+    email.lastError = result.message;
+    email.updatedAt = nowIso();
+  }
+
+  task.updatedAt = nowIso();
+  await Promise.all([persistTasks(), persistEmails()]);
+  return {
+    task: publicTask(task),
+    email: publicEmail(email),
+    result,
+    repairTask: repairTask ? publicTask(repairTask) : undefined,
+  };
+}
+
+async function checkTaskAccessTokens(body: Record<string, unknown>): Promise<{
+  items: Array<{
+    taskId: string;
+    emailId: string;
+    email: string;
+    ok: boolean;
+    inactive: boolean;
+    status: number;
+    message: string;
+    latencyMs: number;
+    banned?: boolean;
+    repairTaskId?: string;
+    skipped?: boolean;
+  }>;
+  checked: number;
+  inactive: number;
+  ok: number;
+  repaired: number;
+  skipped: number;
+}> {
+  if (await hydrateTaskAccessTokensFromTokenOut()) await persistTasks();
+  const taskIds = Array.isArray(body.taskIds)
+    ? body.taskIds.map((item) => String(item)).filter(Boolean)
+    : [];
+  const idSet = new Set(taskIds);
+  const onlyInactive = asBoolean(body.onlyInactive, false);
+  const autoRepair = asBoolean(body.autoRepair, false);
+  const candidates = taskIds.length
+    ? tasks.filter((task) => idSet.has(task.id))
+    : tasks.filter((task) => task.status !== "queued" && task.status !== "running" && (task.accessToken || task.accessTokenPreview));
+
+  const items: Array<{
+    taskId: string;
+    emailId: string;
+    email: string;
+    ok: boolean;
+    inactive: boolean;
+    status: number;
+    message: string;
+    latencyMs: number;
+    banned?: boolean;
+    repairTaskId?: string;
+    skipped?: boolean;
+  }> = [];
+
+  for (const task of candidates) {
+    try {
+      const checked = await checkTaskAccessTokenWithOptions(task, {autoRepair});
+      const inactive = isInactiveAccessTokenResult(checked.result);
+      if (onlyInactive && !inactive) continue;
+      items.push({
+        taskId: task.id,
+        emailId: task.emailId,
+        email: task.email,
+        ok: checked.result.ok,
+        inactive,
+        status: checked.result.status,
+        message: checked.result.message,
+        latencyMs: checked.result.latencyMs,
+        banned: checked.result.banned,
+        repairTaskId: asString(checked.repairTask && (checked.repairTask as Record<string, unknown>).id),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (onlyInactive) continue;
+      recordTaskAccessTokenLiveness(task, {ok: false, status: 0, message});
+      items.push({
+        taskId: task.id,
+        emailId: task.emailId,
+        email: task.email,
+        ok: false,
+        inactive: false,
+        status: 0,
+        message,
+        latencyMs: 0,
+        skipped: true,
+      });
+    }
+  }
+
+  return {
+    items,
+    checked: items.filter((item) => !item.skipped).length,
+    inactive: items.filter((item) => item.inactive).length,
+    ok: items.filter((item) => item.ok).length,
+    repaired: items.filter((item) => item.repairTaskId).length,
+    skipped: items.filter((item) => item.skipped).length,
+  };
+}
+
+async function updateSub2ApiAccountAccessToken(
+  origin: string,
+  adminToken: string,
+  account: Record<string, unknown>,
+  email: EmailRecord,
+  accessToken: string,
+): Promise<void> {
+  const accountId = sub2ApiAccountId(account);
+  if (!accountId) throw new Error("Sub2API 账号缺少 id，无法更新");
+  const credentials = mergeCredentials(
+    sub2ApiAccountCredentials(account),
+    accessToken,
+    email,
+  );
+  await requestSub2ApiJson(origin, `/api/v1/admin/accounts/${encodeURIComponent(accountId)}/apply-oauth-credentials`, {
+    method: "POST",
+    token: adminToken,
+    body: {
+      type: "oauth",
+      credentials,
+      extra: {
+        email: credentials.email || email.email,
+        at_repaired_at: nowIso(),
+        at_repair_source: "gpt-k12",
+      },
+    },
+    timeoutMs: 60000,
+  });
+}
+
+async function updateSub2ApiAccountPlacement(
+  origin: string,
+  adminToken: string,
+  account: Record<string, unknown>,
+  groups: Sub2ApiGroupSelection[],
+  proxy?: Sub2ApiProxySelection,
+): Promise<void> {
+  const accountId = sub2ApiAccountId(account);
+  if (!accountId) throw new Error("Sub2API 账号缺少 id，无法更新分组/IP管理");
+  const body: Record<string, unknown> = {
+    group_ids: groups.map((group) => group.id),
+  };
+  if (proxy) body.proxy_id = proxy.id;
+  await requestSub2ApiJson(origin, `/api/v1/admin/accounts/${encodeURIComponent(accountId)}`, {
+    method: "PUT",
+    token: adminToken,
+    body,
+    timeoutMs: 60000,
+  });
+}
+
+async function tryUpdateSub2ApiAccountPlacement(
+  task: K12Task,
+  origin: string,
+  adminToken: string,
+  account: Record<string, unknown>,
+  groups: Sub2ApiGroupSelection[],
+  proxy?: Sub2ApiProxySelection,
+): Promise<void> {
+  try {
+    await updateSub2ApiAccountPlacement(origin, adminToken, account, groups, proxy);
+    appendLog(
+      task,
+      "ok",
+      `Sub2API noRT 账号已同步分组${proxy ? "/IP管理" : ""}: ${formatSub2ApiGroups(groups)}${proxy ? `; ${formatSub2ApiProxy(proxy)}` : ""}`,
+    );
+  } catch (error) {
+    appendLog(task, "warn", `Sub2API noRT 账号分组/IP管理同步失败: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function buildSub2ApiNoRtCreateBody(
+  accountName: string,
+  credentials: Record<string, unknown>,
+  email: EmailRecord,
+  groups: Sub2ApiGroupSelection[],
+  notes: string,
+  source: string,
+  proxy?: Sub2ApiProxySelection,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    name: accountName,
+    notes,
+    platform: "openai",
+    type: "oauth",
+    credentials,
+    concurrency: appConfig.sub2apiConcurrency,
+    priority: appConfig.sub2apiAccountPriority,
+    rate_multiplier: 1,
+    group_ids: groups.map((group) => group.id),
+    auto_pause_on_expired: true,
+    extra: {email: credentials.email || email.email, no_rt: true, source},
+  };
+  if (proxy) body.proxy_id = proxy.id;
+  return body;
+}
+
+async function createSub2ApiNoRtAccountFromAccessToken(task: K12Task, email: EmailRecord, accessToken: string): Promise<string> {
+  const groupNames = parseSub2ApiGroupNames(task.sub2apiGroupName || appConfig.sub2apiGroupName);
+  const {origin, token: adminToken} = await loginSub2ApiAdmin();
+  const groups = await resolveSub2ApiGroups(origin, adminToken, groupNames);
+  const proxy = await resolveSub2ApiProxy(origin, adminToken);
+
+  const credentials = buildSub2ApiCredentialsFromAccessToken(accessToken, email.email);
+  const workspaceSuffix = workspaceAccountNameSuffix(task, accessToken);
+  const accountName = `${email.email}${workspaceSuffix ? `--${workspaceSuffix}` : ""}--noRT`;
+  await requestSub2ApiJson(origin, "/api/v1/admin/accounts", {
+    method: "POST",
+    token: adminToken,
+    body: buildSub2ApiNoRtCreateBody(
+      accountName,
+      credentials,
+      email,
+      groups,
+      "noRT fallback: OAuth add-phone blocked; imported access_token only, no refresh_token",
+      "ai-gpt-k12-add-phone-fallback",
+      proxy,
+    ),
+  });
+  appendLog(
+    task,
+    "warn",
+    `Sub2API 已用 AT fallback 创建 noRT 账号: ${accountName} (${formatSub2ApiGroups(groups)}${proxy ? `; IP管理 ${formatSub2ApiProxy(proxy)}` : ""})`,
+  );
+  return accountName;
+}
+
+async function upsertSub2ApiNoRtAccountFromAccessToken(task: K12Task, email: EmailRecord, accessToken: string): Promise<string> {
+  const groupNames = parseSub2ApiGroupNames(task.sub2apiGroupName || appConfig.sub2apiGroupName);
+  const workspaceSuffix = workspaceAccountNameSuffix(task, accessToken);
+  const accountName = `${email.email}${workspaceSuffix ? `--${workspaceSuffix}` : ""}--noRT`;
+  const {origin, token: adminToken} = await loginSub2ApiAdmin();
+  const groups = await resolveSub2ApiGroups(origin, adminToken, groupNames);
+  const proxy = await resolveSub2ApiProxy(origin, adminToken);
+  const existing = await findSub2ApiAccountByName(origin, adminToken, [accountName]);
+  if (existing) {
+    await updateSub2ApiAccountAccessToken(origin, adminToken, existing, email, accessToken);
+    await tryUpdateSub2ApiAccountPlacement(task, origin, adminToken, existing, groups, proxy);
+    appendLog(task, "ok", `Sub2API noRT 账号已存在，已更新 AT: ${accountName}`);
+    return accountName;
+  }
+
+  const credentials = buildSub2ApiCredentialsFromAccessToken(accessToken, email.email);
+  await requestSub2ApiJson(origin, "/api/v1/admin/accounts", {
+    method: "POST",
+    token: adminToken,
+    body: buildSub2ApiNoRtCreateBody(
+      accountName,
+      credentials,
+      email,
+      groups,
+      "noRT mode: imported K12 access_token only, no refresh_token",
+      "ai-gpt-k12-nort-mode",
+      proxy,
+    ),
+    timeoutMs: 60000,
+  });
+  appendLog(
+    task,
+    "ok",
+    `Sub2API noRT 账号已创建: ${accountName} (${formatSub2ApiGroups(groups)}${proxy ? `; IP管理 ${formatSub2ApiProxy(proxy)}` : ""})`,
+  );
+  return accountName;
+}
+
+async function getAuthSessionCandidates(client: any): Promise<Record<string, unknown>[]> {
+  const candidates: Record<string, unknown>[] = [];
+  if (typeof client.readCookie !== "function") return candidates;
+
+  const cookieNames = [
+    "oai-client-auth-session",
+    "__Secure-oai-client-auth-session",
+    "__Host-oai-client-auth-session",
+  ];
+  for (const cookieName of cookieNames) {
+    const raw = await client.readCookie(AUTH_BASE_URL, cookieName).catch(() => "");
+    if (!raw) continue;
+    const encoded = String(raw).split(".")[0] || "";
+    if (!encoded) continue;
+    try {
+      const decoded = decodeBase64UrlJson(encoded);
+      if (decoded && typeof decoded === "object") {
+        candidates.push(decoded as Record<string, unknown>);
+      }
+    } catch {
+      // Cookie may not be a signed JSON payload in all auth variants.
+    }
+  }
+  return candidates;
+}
+
+async function createOpenAIClientForEmail(task: K12Task, email: EmailRecord): Promise<any> {
+  await warnIfSourceNewerThanServerStart(task);
+  await ensureSentinelSdk();
+  const {OpenAIClient, generateRandomDeviceProfile, MailboxUrlCodeProvider} = await loadBundleModules();
+  let baseline: unknown = null;
+  let fetchOtp: (label: string) => Promise<string>;
+
+  if (email.otpMode === "manual") {
+    appendLog(task, "info", "当前邮箱为手动接码模式");
+    fetchOtp = (label: string) => waitForManualEmailOtp(task, email, label);
+  } else if (email.otpMode === "smsbower-mail") {
+    appendLog(task, "info", `当前邮箱为 SMSBower Gmail 动态接码模式: ${email.smsBowerMailId || "-"}`);
+    fetchOtp = (label: string) => waitForSmsBowerMailCode(email, task, label);
+  } else if (email.otpMode === "emailnator") {
+    appendLog(task, "info", `当前邮箱为 Emailnator Gmail 动态接码模式: ${email.email}`);
+    fetchOtp = (label: string) => waitForEmailnatorCode(email, task, label);
+  } else {
+    const providerInfo = mailboxProviderInfo(email.mailboxUrl);
+    appendLog(task, "info", `邮箱接码 provider=${providerInfo.provider} api-mode=${providerInfo.apiMode}`);
+    if (providerInfo.zephyrSwitchedToCheckMail) {
+      appendLog(task, "ok", "Zephyr 邮箱链接已切换到 /api/check-mail");
+    }
+    const mailboxProvider = new MailboxUrlCodeProvider(email.mailboxUrl);
+    let baselineError = "";
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        baseline = await mailboxProvider.snapshot();
+        appendLog(task, "info", "邮箱基线已读取，等待新验证码");
+        break;
+      } catch (error) {
+        baselineError = error instanceof Error ? error.message : String(error);
+        appendLog(task, "warn", `邮箱基线读取失败 (${attempt}/3): ${baselineError}`);
+        if (attempt < 3) await sleep(3000);
+      }
+    }
+    if (!baseline) {
+      throw new Error(`邮箱基线读取失败，已停止任务以避免提交旧验证码: ${baselineError || "unknown"}`);
+    }
+
+    fetchOtp = async (label: string) => {
+      appendLog(task, "info", `等待 ${label} 验证码: ${email.email}`);
+      const code = await mailboxProvider.waitForCode({
+        baseline,
+        timeoutMs: 120000,
+        intervalMs: 3000,
+        allowBaselineCodeAfterMs: 0,
+      });
+      appendLog(task, "ok", `${label} 验证码已获取`);
+      try {
+        baseline = await mailboxProvider.snapshot();
+      } catch {
+        // Baseline refresh is best effort only.
+      }
+      return code;
+    };
+  }
+
+  return new OpenAIClient({
+    email: email.email,
+    password: appConfig.defaultPassword,
+    proxyUrl: task.openaiProxyUrl || "direct",
+    deviceProfile: generateRandomDeviceProfile(),
+    signupScreenHint: "signup",
+    bindEmail: email.email,
+    fetchEmailOtp: () => fetchOtp("登录"),
+    fetchAddEmailOtp: () => fetchOtp("绑定邮箱"),
+  });
+}
+
+function collectIds(value: unknown, names: string[], out = new Set<string>()): Set<string> {
+  if (Array.isArray(value)) {
+    for (const item of value) collectIds(item, names, out);
+    return out;
+  }
+  if (!value || typeof value !== "object") return out;
+  const record = value as Record<string, unknown>;
+  for (const [key, child] of Object.entries(record)) {
+    if (names.includes(key.toLowerCase()) && typeof child === "string" && child.trim()) {
+      out.add(child.trim());
+    }
+    collectIds(child, names, out);
+  }
+  return out;
+}
+
+interface AuthAccountChoice {
+  sessionId: string;
+  email: string;
+  label: string;
+  source: string;
+}
+
+function decodeHtmlEntities(value: string): string {
+  const named: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: "\"",
+    apos: "'",
+    nbsp: " ",
+  };
+  return value.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, entity: string) => {
+    const key = entity.toLowerCase();
+    if (key.startsWith("#x")) {
+      const code = Number.parseInt(key.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    if (key.startsWith("#")) {
+      const code = Number.parseInt(key.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+    }
+    return named[key] ?? match;
+  });
+}
+
+function textFromHtml(value: string): string {
+  return decodeHtmlEntities(value.replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim());
+}
+
+function parseChooseAccountChoices(html: string): AuthAccountChoice[] {
+  const choices: AuthAccountChoice[] = [];
+  const seen = new Set<string>();
+  const buttonMatches = html.matchAll(/<button\b[\s\S]*?<\/button>/gi);
+  for (const match of buttonMatches) {
+    const button = match[0];
+    if (!/\bname\s*=\s*["']session_id["']/i.test(button)) continue;
+    const valueMatch = button.match(/\bvalue\s*=\s*["']([^"']+)["']/i);
+    const sessionId = decodeHtmlEntities(valueMatch?.[1] || "").trim();
+    if (!sessionId || seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    const decodedButton = decodeHtmlEntities(button);
+    const email = decodedButton.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)?.[0]?.toLowerCase() || "";
+    choices.push({
+      sessionId,
+      email,
+      label: textFromHtml(button).slice(0, 120),
+      source: "html",
+    });
+  }
+  return choices;
+}
+
+function orderChooseAccountChoices(choices: AuthAccountChoice[], expectedEmail = ""): AuthAccountChoice[] {
+  const expected = expectedEmail.trim().toLowerCase();
+  if (!expected) return choices;
+  const exact = choices.filter((item) => item.email === expected);
+  const unknown = choices.filter((item) => !item.email);
+  const mismatched = choices.filter((item) => item.email && item.email !== expected);
+  return [...exact, ...unknown, ...mismatched];
+}
+
+async function extractNextAuthUrl(response: Response, baseUrl: string): Promise<{nextUrl: string; error: string}> {
+  const location = response.headers.get("location");
+  if (location) return {nextUrl: new URL(location, baseUrl).toString(), error: ""};
+
+  const text = await response.text().catch(() => "");
+  const trimmed = text.slice(0, 500);
+  try {
+    const data = JSON.parse(text) as {continue_url?: string; page?: {payload?: {url?: string}}};
+    const nextUrl = String(data.page?.payload?.url || data.continue_url || "");
+    if (nextUrl) return {nextUrl: new URL(nextUrl, baseUrl).toString(), error: ""};
+  } catch {
+    // Some auth endpoints return HTML after a form submit.
+  }
+
+  const callbackMatch = text.match(/http:\/\/localhost:1455\/auth\/callback\?[^"' <]+/i);
+  if (callbackMatch) return {nextUrl: callbackMatch[0].replace(/&amp;/g, "&"), error: ""};
+
+  const authUrlMatch = text.match(/https:\/\/auth\.openai\.com\/[^"' <]+/i);
+  if (authUrlMatch) return {nextUrl: authUrlMatch[0].replace(/&amp;/g, "&"), error: ""};
+
+  if (!response.ok) return {nextUrl: "", error: `HTTP ${response.status}: ${trimmed}`};
+  return {nextUrl: "", error: `无跳转地址: ${trimmed}`};
+}
+
+async function submitChooseAccountPayload(
+  client: any,
+  payload: Record<string, unknown>,
+  refererUrl: string,
+  task?: K12Task,
+): Promise<{nextUrl: string; error: string}> {
+  const payloadKey = JSON.stringify(payload);
+  const response = await client.fetch(`${AUTH_BASE_URL}/api/accounts/session/select`, {
+    method: "POST",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: AUTH_BASE_URL,
+      referer: refererUrl,
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "same-origin",
+    }),
+    body: JSON.stringify(payload),
+  });
+  const result = await extractNextAuthUrl(response, refererUrl);
+  if (task) {
+    appendLog(task, result.nextUrl ? "info" : "warn", `choose-account api ${payloadKey} -> ${result.nextUrl || result.error}`);
+  }
+  return result;
+}
+
+async function submitChooseAccountForm(
+  client: any,
+  sessionId: string,
+  refererUrl: string,
+  task?: K12Task,
+): Promise<{nextUrl: string; error: string}> {
+  const response = await client.fetch(AUTH_CHOOSE_ACCOUNT_URL, {
+    method: "POST",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "content-type": "application/x-www-form-urlencoded",
+      origin: AUTH_BASE_URL,
+      referer: refererUrl,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+    body: new URLSearchParams({session_id: sessionId}).toString(),
+  });
+  const result = await extractNextAuthUrl(response, refererUrl);
+  if (task) {
+    appendLog(task, result.nextUrl ? "info" : "warn", `choose-account form session_id=${sessionId} -> ${result.nextUrl || result.error}`);
+  }
+  return result;
+}
+
+async function restartAuthFromChooseAccount(client: any, task: K12Task | undefined, chooseUrl: string): Promise<string> {
+  if (task) appendLog(task, "warn", "choose-account 未匹配到当前邮箱，改走“登录至另一个帐户”重新接码");
+  const response = await client.fetch(`${AUTH_BASE_URL}/log-in-or-create-account`, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      referer: chooseUrl,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  const location = response.headers.get("location");
+  const currentUrl = location ? new URL(location, chooseUrl).toString() : (response.url || `${AUTH_BASE_URL}/log-in-or-create-account`);
+  if (currentUrl === `${AUTH_BASE_URL}/log-in-or-create-account` || currentUrl.startsWith(`${AUTH_BASE_URL}/log-in-or-create-account`)) {
+    return loginAuthFlowWithEmailOtp(client, task, {allowConsent: true});
+  }
+  return continueAuthSteps(client, currentUrl, task, {allowConsent: true});
+}
+
+async function chooseCurrentAuthAccount(client: any, task?: K12Task, chooseUrl = AUTH_CHOOSE_ACCOUNT_URL): Promise<string> {
+  const expectedEmail = task?.email?.trim().toLowerCase() || "";
+  const pageResp = await client.fetch(chooseUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      referer: AUTH_BASE_URL,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+  });
+  const redirected = pageResp.headers.get("location");
+  if (redirected) return new URL(redirected, chooseUrl).toString();
+  const pageHtml = await pageResp.text().catch(() => "");
+  const htmlChoices = parseChooseAccountChoices(pageHtml);
+  for (const choice of htmlChoices) {
+    if (task) appendLog(task, "info", `choose-account html session_id=${choice.sessionId} email=${choice.email || "(unknown)"}`);
+  }
+
+  const sessionCandidates = await getAuthSessionCandidates(client);
+  const accountIds = new Set<string>();
+  const sessionIds = new Set<string>();
+  const userIds = new Set<string>();
+  for (const candidate of sessionCandidates) {
+    collectIds(candidate, ["account_id", "accountid", "account"], accountIds);
+    collectIds(candidate, ["session_id", "sessionid", "id"], sessionIds);
+    collectIds(candidate, ["user_id", "userid"], userIds);
+  }
+
+  for (const choice of orderChooseAccountChoices(htmlChoices, expectedEmail)) {
+    if (expectedEmail && choice.email && choice.email !== expectedEmail) {
+      if (task) appendLog(task, "warn", `choose-account 跳过非当前邮箱 session: ${choice.email}`);
+      continue;
+    }
+    const apiResult = await submitChooseAccountPayload(client, {session_id: choice.sessionId}, chooseUrl, task);
+    if (apiResult.nextUrl && !apiResult.nextUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) return apiResult.nextUrl;
+    const formResult = await submitChooseAccountForm(client, choice.sessionId, chooseUrl, task);
+    if (formResult.nextUrl && !formResult.nextUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) return formResult.nextUrl;
+  }
+
+  const hasOnlyMismatchedHtmlChoices = expectedEmail
+    && htmlChoices.length > 0
+    && htmlChoices.every((item) => item.email && item.email !== expectedEmail);
+  if (hasOnlyMismatchedHtmlChoices) {
+    return restartAuthFromChooseAccount(client, task, chooseUrl);
+  }
+
+  const payloads: Record<string, unknown>[] = [{}];
+  for (const accountId of accountIds) payloads.push({account_id: accountId});
+  for (const sessionId of sessionIds) payloads.push({session_id: sessionId});
+  for (const userId of userIds) payloads.push({user_id: userId});
+  for (const accountId of accountIds) {
+    for (const sessionId of sessionIds) payloads.push({account_id: accountId, session_id: sessionId});
+  }
+  payloads.push({account_id: "default"}, {session_id: "default"});
+
+  let lastError = "";
+  const seen = new Set<string>();
+
+  for (const payload of payloads) {
+    const payloadKey = JSON.stringify(payload);
+    if (seen.has(payloadKey)) continue;
+    seen.add(payloadKey);
+    const result = await submitChooseAccountPayload(client, payload, chooseUrl, task);
+    if (result.nextUrl && !result.nextUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) return result.nextUrl;
+    lastError = result.error || (result.nextUrl ? `仍停在 choose-an-account: ${result.nextUrl}` : "");
+  }
+
+  if (expectedEmail) return restartAuthFromChooseAccount(client, task, chooseUrl);
+  throw new Error(`choose-an-account 自动选择失败: ${lastError || "unknown"}`);
+}
+
+async function followToLocalhostCallback(client: any, startUrl: string, task?: K12Task): Promise<string> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop < 12; hop += 1) {
+    if (currentUrl.startsWith(DEFAULT_OAUTH_REDIRECT_URI)) return currentUrl;
+    if (currentUrl.startsWith(CODEX_CONSENT_URL)) {
+      currentUrl = await continueCodexConsent(client, currentUrl, task);
+      continue;
+    }
+    if (isAddPhoneUrl(currentUrl)) {
+      throw new Error("登录后触发 add-phone 手机接码页面，按 K12 规则判定失败");
+    }
+    if (currentUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) {
+      currentUrl = await chooseCurrentAuthAccount(client, task, currentUrl);
+      continue;
+    }
+    const response = await client.fetch(currentUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: oauthBrowserHeaders(client),
+    });
+    const location = response.headers.get("location");
+    if (location) {
+      currentUrl = new URL(location, currentUrl).toString();
+      if (currentUrl.startsWith(DEFAULT_OAUTH_REDIRECT_URI)) return currentUrl;
+      if (isAddPhoneUrl(currentUrl)) {
+        throw new Error("登录后触发 add-phone 手机接码页面，按 K12 规则判定失败");
+      }
+      continue;
+    }
+    if (response.url?.startsWith(DEFAULT_OAUTH_REDIRECT_URI)) return response.url;
+    if (response.url?.startsWith(CODEX_CONSENT_URL)) {
+      currentUrl = await continueCodexConsent(client, response.url, task);
+      continue;
+    }
+    if (response.url && isAddPhoneUrl(response.url)) {
+      throw new Error("登录后触发 add-phone 手机接码页面，按 K12 规则判定失败");
+    }
+    if (response.url?.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) {
+      currentUrl = await chooseCurrentAuthAccount(client, task, response.url);
+      continue;
+    }
+    throw new Error(`OAuth 跳转未到达 callback: status=${response.status} url=${response.url || currentUrl}`);
+  }
+  throw new Error(`OAuth 跳转次数过多，最后停在 ${currentUrl}`);
+}
+
+async function continueCodexConsent(client: any, consentUrl: string, task?: K12Task): Promise<string> {
+  if (task) appendLog(task, "info", "已到 Codex consent 页，优先选择 K12 workspace");
+  await client.fetch(consentUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      referer: AUTH_BASE_URL,
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "same-origin",
+    }),
+  }).catch(() => undefined);
+
+  try {
+    const nextUrl = await selectAuthWorkspace(client, task, consentUrl);
+    if (nextUrl && !nextUrl.startsWith(CODEX_CONSENT_URL)) return nextUrl;
+  } catch (error) {
+    if (task) appendLog(task, "warn", `consent workspace/select 不可用，改为直接 Continue: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  if (task) appendLog(task, "info", "Codex consent fallback：直接点击 Continue");
+  const response = await client.fetch(consentUrl, {
+    method: "POST",
+    redirect: "manual",
+    headers: oauthBrowserHeaders(client, {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: AUTH_BASE_URL,
+      referer: consentUrl,
+    }),
+    body: "consent=true",
+  });
+  const location = response.headers.get("location");
+  if (location) {
+    return new URL(location, consentUrl).toString();
+  }
+  if (response.url?.startsWith(DEFAULT_OAUTH_REDIRECT_URI)) return response.url;
+  if (response.status >= 200 && response.status < 300) {
+    const text = await response.text().catch(() => "");
+    const callbackMatch = text.match(/http:\/\/localhost:1455\/auth\/callback\?[^"' <]+/i);
+    if (callbackMatch) return callbackMatch[0].replace(/&amp;/g, "&");
+  }
+  throw new Error(`Codex consent Continue 未返回 callback/location: HTTP ${response.status}`);
+}
+
+async function loginViaSub2ApiAuthorizeUrl(client: any, authorizeUrl: string, task?: K12Task): Promise<string> {
+  const openResponse = await client.fetch(authorizeUrl, {
+    redirect: "follow",
+    headers: oauthBrowserHeaders(client, {
+      "accept-encoding": "gzip, deflate, br",
+      "sec-fetch-dest": "document",
+      "sec-fetch-mode": "navigate",
+      "sec-fetch-site": "none",
+    }),
+  });
+  if (!openResponse.ok) {
+    throw new Error(`Sub2API OAuth URL 请求失败: HTTP ${openResponse.status}`);
+  }
+  let currentUrl = openResponse.url || authorizeUrl;
+  if (currentUrl.startsWith(DEFAULT_OAUTH_REDIRECT_URI)) return currentUrl;
+  if (isAddPhoneUrl(currentUrl)) {
+    throw new Error("登录后触发 add-phone 手机接码页面，按 K12 规则判定失败");
+  }
+  if (currentUrl.startsWith(AUTH_CHOOSE_ACCOUNT_URL)) {
+    currentUrl = await chooseCurrentAuthAccount(client, task, currentUrl);
+    return followToLocalhostCallback(client, currentUrl, task);
+  }
+
+  if (currentUrl === CODEX_CONSENT_URL) {
+    currentUrl = await continueCodexConsent(client, currentUrl, task);
+    return followToLocalhostCallback(client, currentUrl, task);
+  }
+
+  if (currentUrl === `${AUTH_BASE_URL}/log-in`) {
+    let continueUrl = await loginAuthFlowWithEmailOtp(client, task, {allowConsent: true});
+    return followToLocalhostCallback(client, continueUrl, task);
+  }
+
+  if (currentUrl.startsWith(CODEX_CONSENT_URL)) {
+    currentUrl = await continueCodexConsent(client, currentUrl, task);
+    return followToLocalhostCallback(client, currentUrl, task);
+  }
+
+  return followToLocalhostCallback(client, currentUrl, task);
+}
+
+async function runK12WorkspaceJoinForWorkspace(
+  client: any,
+  task: K12Task,
+  email: EmailRecord,
+  baseAccessToken: string,
+  workspaceId: string,
+): Promise<string> {
+  if (!baseAccessToken) {
+    throw new Error("K12 空间执行需要 AT：请启用 Sub2API OAuth，或先建立 ChatGPT Web session 后从 /api/auth/session 获取 accessToken");
+  }
+
+  await runK12WorkspaceInviteForWorkspace(client, task, baseAccessToken, workspaceId, {email});
+  return runK12WorkspaceSwitchAndRecordForWorkspace(client, task, email, baseAccessToken, workspaceId);
+}
+
+async function runK12WorkspaceJoinAndExchangeForWorkspace(
+  client: any,
+  task: K12Task,
+  email: EmailRecord,
+  baseAccessToken: string,
+  workspaceId: string,
+): Promise<string> {
+  if (!baseAccessToken) {
+    throw new Error("K12 空间执行需要 AT：请先建立 ChatGPT Web session 后从 /api/auth/session 获取 accessToken");
+  }
+
+  await runK12WorkspaceInviteForWorkspace(client, task, baseAccessToken, workspaceId, {email});
+  await checkK12WorkspaceMembership(client, task, baseAccessToken, workspaceId, email);
+  const workspaceToken = await exchangeChatGptWorkspaceSessionToken(client, task, workspaceId);
+  return workspaceToken;
+}
+
+async function runK12WorkspaceInviteForWorkspace(
+  client: any,
+  task: K12Task,
+  baseAccessToken: string,
+  workspaceId: string,
+  options: {logExisting?: boolean; email?: EmailRecord} = {},
+): Promise<void> {
+  if (!baseAccessToken) {
+    throw new Error("K12 空间执行需要 AT：请启用 Sub2API OAuth，或先建立 ChatGPT Web session 后从 /api/auth/session 获取 accessToken");
+  }
+  if (hasSuccessfulWorkspaceInvite(task, workspaceId)) {
+    if (options.logExisting) {
+      appendLog(task, "info", `K12 ${task.route}: ${workspaceId.slice(0, 8)}... 已有成功记录，跳过重复申请`);
+    }
+    return;
+  }
+  const email = options.email || emailForTask(task);
+  if (isWorkspaceVisibleInEmailCache(email, workspaceId)) {
+    task.workspaceResults.push({
+      workspaceId,
+      route: task.route,
+      ok: true,
+      status: 200,
+      body: "accounts/check visible; skipped duplicate invite",
+      attempt: 0,
+    });
+    appendLog(task, "ok", `K12 申请阶段: workspace ${workspaceId.slice(0, 8)}... 已在 accounts/check 可见，跳过重复申请`);
+    await persistTasks();
+    return;
+  }
+  const result = await sendK12Invite(task, client, baseAccessToken, workspaceId, task.route);
+  task.workspaceResults.push(result);
+  await persistTasks();
+  if (!result.ok) {
+    throw new Error(`K12 ${task.route} workspace=${workspaceId} 失败: HTTP ${result.status}: ${result.body.slice(0, 240)}`);
+  }
+}
+
+async function runK12WorkspaceSwitchAndRecordForWorkspace(
+  client: any,
+  task: K12Task,
+  email: EmailRecord,
+  baseAccessToken: string,
+  workspaceId: string,
+): Promise<string> {
+  if (!baseAccessToken) {
+    throw new Error("K12 空间执行需要 AT：请启用 Sub2API OAuth，或先建立 ChatGPT Web session 后从 /api/auth/session 获取 accessToken");
+  }
+  await checkK12WorkspaceMembership(client, task, baseAccessToken, workspaceId, email);
+  const workspaceToken = await switchToK12WorkspaceAccessToken(client, task, baseAccessToken, workspaceId);
+  if (!isAccessTokenForWorkspace(workspaceToken, workspaceId)) {
+    throw new Error(`workspace=${workspaceId} 已申请成功，但未拿到对应 K12 AT: ${describeAccessTokenContext(workspaceToken)}`);
+  }
+  recordAccessToken(task, email, workspaceToken);
+  await appendTokenOut(workspaceToken);
+  return workspaceToken;
+}
+
+async function runK12WorkspaceJoin(client: any, task: K12Task, email: EmailRecord, accessToken: string): Promise<string> {
+  if (!task.runWorkspaceJoin) return accessToken;
+  let latestToken = accessToken;
+  for (const workspaceId of targetK12WorkspaceIds(task)) {
+    latestToken = await runK12WorkspaceJoinForWorkspace(client, task, email, accessToken, workspaceId);
+  }
+  return latestToken;
+}
+
+async function runNoRtWorkspaceBatchTwoPhase(
+  client: any,
+  task: K12Task,
+  email: EmailRecord,
+  baseAccessToken: string,
+  workspaceIds: string[],
+): Promise<string> {
+  if (!baseAccessToken) {
+    throw new Error("K12 空间执行需要 AT：请启用 Sub2API OAuth，或先建立 ChatGPT Web session 后从 /api/auth/session 获取 accessToken");
+  }
+
+  appendLog(task, "info", "noRT workspace token 模式: chatgpt session exchange, 禁用 auth callback workspace 切换");
+  appendLog(task, "info", "noRT 安全策略: 批内连续 exchange，结束仅恢复个人/free 一次，禁止 logout");
+  appendLog(task, "info", `Sub2API noRT 批处理模式：阶段 1 集中申请 ${workspaceIds.length} 个 workspace`);
+  await refreshVisibleWorkspacesFromAccountsCheck(client, task, email, baseAccessToken, "K12 申请阶段开始");
+  for (let workspaceIndex = 0; workspaceIndex < workspaceIds.length; workspaceIndex += 1) {
+    assertNotCanceled(task);
+    const workspaceId = workspaceIds[workspaceIndex];
+    appendLog(task, "info", `K12 申请阶段: ${workspaceIndex + 1}/${workspaceIds.length} ${workspaceId}`);
+    await runK12WorkspaceInviteForWorkspace(client, task, baseAccessToken, workspaceId, {logExisting: true, email});
+  }
+  appendLog(task, "ok", `K12 申请阶段完成: ${workspaceIds.length}/${workspaceIds.length}`);
+
+  const collected: {workspaceId: string; accessToken: string}[] = [];
+  appendLog(task, "info", `Sub2API noRT 批处理模式：阶段 2 连续 session exchange 获取 ${workspaceIds.length} 个 workspace AT`);
+  appendLog(task, "info", "阶段 2 不在每个 workspace 后切回个人/free，避免 K12/free 反复 setCurrentAccount 撤销旧 AT");
+  for (let workspaceIndex = 0; workspaceIndex < workspaceIds.length; workspaceIndex += 1) {
+    assertNotCanceled(task);
+    const workspaceId = workspaceIds[workspaceIndex];
+    appendLog(task, "info", `K12 token exchange 阶段: ${workspaceIndex + 1}/${workspaceIds.length} ${workspaceId}`);
+    await checkK12WorkspaceMembership(client, task, baseAccessToken, workspaceId, email);
+    const workspaceToken = await exchangeChatGptWorkspaceSessionToken(client, task, workspaceId);
+    collected.push({workspaceId, accessToken: workspaceToken});
+    appendLog(task, "ok", `workspace AT 已暂存，等待批量结束后统一恢复再写入: ${workspaceId.slice(0, 8)}...`);
+  }
+  appendLog(task, "ok", `K12 token exchange 阶段完成: ${collected.length}/${workspaceIds.length}`);
+
+  await restoreChatGptCurrentAccountToLoginBase(client, task, email, baseAccessToken, "批量 exchange 完成后唯一恢复");
+  appendLog(task, "info", `Sub2API noRT 批处理模式：已按要求跳过入库前自动测活 ${collected.length} 个 workspace AT`);
+
+  appendLog(task, "info", `Sub2API noRT 批处理模式：阶段 3 统一 upsert 并覆盖写出 JSON ${collected.length} 个 workspace`);
+  for (let itemIndex = 0; itemIndex < collected.length; itemIndex += 1) {
+    assertNotCanceled(task);
+    const item = collected[itemIndex];
+    appendLog(task, "info", `Sub2API noRT 入库阶段: ${itemIndex + 1}/${collected.length} ${item.workspaceId}`);
+    recordAccessToken(task, email, item.accessToken);
+    await appendTokenOut(item.accessToken);
+    await upsertAndExportNoRtWorkspaceToken(task, email, item.accessToken, "gpt-k12-nort-session-exchange");
+  }
+  appendLog(task, "ok", `Sub2API noRT 入库阶段完成: ${collected.length}/${workspaceIds.length}`);
+  return collected.at(-1)?.accessToken || baseAccessToken;
+}
+
+async function upsertAndExportNoRtWorkspaceToken(
+  task: K12Task,
+  email: EmailRecord,
+  accessToken: string,
+  source = "gpt-k12-nort",
+): Promise<string> {
+  const accountName = await upsertSub2ApiNoRtAccountFromAccessToken(task, email, accessToken);
+  task.sub2apiAccount = accountName;
+  email.sub2apiAccount = accountName;
+  await tryWriteAccountJsonFile(task, email, accessToken, {accountName, source});
+  await Promise.all([persistTasks(), persistEmails()]);
+  return accountName;
+}
+
+async function exportJsonOnlyWorkspaceToken(
+  task: K12Task,
+  email: EmailRecord,
+  accessToken: string,
+  fallbackWorkspaceId: string,
+): Promise<void> {
+  const workspaceId = summarizeToken(accessToken).accountId || fallbackWorkspaceId;
+  const accountName = expectedWorkspaceAccountName(task, email, workspaceId);
+  await tryWriteAccountJsonFile(task, email, accessToken, {accountName, source: "gpt-k12-json-only"});
+  await persistTasks();
+}
+
+function clearTaskErrorState(task: K12Task, email: EmailRecord): void {
+  delete task.error;
+  email.lastError = "";
+}
+
+function markTaskSuccess(task: K12Task, email: EmailRecord): void {
+  task.status = "success";
+  email.status = "success";
+  clearTaskErrorState(task, email);
+}
+
+async function runTask(task: K12Task): Promise<void> {
+  const email = emails.find((item) => item.id === task.emailId);
+  if (!email) {
+    task.status = "failed";
+    task.error = "邮箱记录不存在";
+    task.finishedAt = nowIso();
+    await persistTasks();
+    return;
+  }
+  if (email.status === "banned") {
+    task.status = "failed";
+    task.error = "邮箱已标记封号，跳过任务";
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    appendLog(task, "error", task.error);
+    await persistTasks();
+    return;
+  }
+
+  task.status = "running";
+  task.runAfter = undefined;
+  task.finishedAt = undefined;
+  task.startedAt = nowIso();
+  task.updatedAt = nowIso();
+  email.status = "running";
+  email.lastTaskId = task.id;
+  clearTaskErrorState(task, email);
+  await Promise.all([persistTasks(), persistEmails()]);
+
+  let client: any | undefined;
+  let baseAccessTokenForWorkspaceRestore = "";
+  let workspaceSessionRestoreRequired = false;
+  try {
+    process.env.OPENAI_FETCH_TIMEOUT_MS = String(appConfig.openaiFetchTimeoutMs);
+    await ensureSentinelSdk();
+
+    client = await createOpenAIClientForEmail(task, email);
+    const useNoRtMode = task.sub2apiNoRtMode === true;
+
+    let accessToken = "";
+    let jsonCredentials: Record<string, unknown> | undefined;
+    let jsonSource = "gpt-k12";
+    let jsonOnlyBatchExported = false;
+    if (task.runWorkspaceJoin) {
+      accessToken = await loginChatGptWebAndGetAccessToken(client, task, email.email);
+      recordAccessToken(task, email, accessToken);
+      await appendTokenOut(accessToken);
+    }
+
+    if (task.runSub2Api) {
+      assertNotCanceled(task);
+      if (!appConfig.sub2apiUrl || !appConfig.sub2apiEmail || !appConfig.sub2apiPassword) {
+        throw new Error("Sub2API 配置不完整：地址、账号、密码均不能为空");
+      }
+      if (useNoRtMode) {
+        if (!accessToken) {
+          accessToken = await loginChatGptWebAndGetAccessToken(client, task, email.email);
+          recordAccessToken(task, email, accessToken);
+          await appendTokenOut(accessToken);
+        }
+
+        const baseAccessToken = accessToken;
+        const workspaceIds = task.runWorkspaceJoin ? targetK12WorkspaceIds(task) : [];
+        if (workspaceIds.length) {
+          baseAccessTokenForWorkspaceRestore = baseAccessToken;
+          workspaceSessionRestoreRequired = true;
+        }
+        if (workspaceIds.length) {
+          accessToken = await runNoRtWorkspaceBatchTwoPhase(client, task, email, baseAccessToken, workspaceIds);
+        } else {
+          appendLog(task, "info", "Sub2API noRT 模式已开启：跳过 OAuth，用当前 AT 入库");
+          accessToken = await ensureK12AccessTokenForNoRt(client, task, accessToken);
+          recordAccessToken(task, email, accessToken);
+          await appendTokenOut(accessToken);
+          await upsertAndExportNoRtWorkspaceToken(task, email, accessToken, "gpt-k12-nort");
+        }
+        jsonSource = "gpt-k12-nort";
+      } else {
+        try {
+          const {Sub2ApiClient} = await loadBundleModules();
+          const groupNames = parseSub2ApiGroupNames(task.sub2apiGroupName || appConfig.sub2apiGroupName);
+          const primaryGroupName = groupNames[0] || "k12";
+          appendLog(task, "info", `Sub2API OA 授权入库，分组 ${groupNames.join(", ")}${appConfig.sub2apiProxyName ? `，IP管理 ${appConfig.sub2apiProxyName}` : ""}`);
+          const sub2api = new Sub2ApiClient({
+            url: appConfig.sub2apiUrl,
+            email: appConfig.sub2apiEmail,
+            password: appConfig.sub2apiPassword,
+            groupName: primaryGroupName,
+            groupNames,
+            proxyName: appConfig.sub2apiProxyName,
+            accountPriority: appConfig.sub2apiAccountPriority,
+            concurrency: appConfig.sub2apiConcurrency,
+          });
+          const prepared = await sub2api.prepareOpenAiOAuth();
+          appendLog(task, "info", `Sub2API OAuth URL 已生成: ${prepared.groupLabel}`);
+          const callbackUrl = await loginViaSub2ApiAuthorizeUrl(client, prepared.oauthUrl, task);
+          appendLog(task, "info", "OAuth callback 已获取，交给 Sub2API exchange-code");
+          const workspaceSuffix = workspaceAccountNameSuffix(task, accessToken);
+          const accountName = `${email.email}---${primaryGroupName}${workspaceSuffix ? `---${workspaceSuffix}` : ""}`;
+          const created = await sub2api.exchangeCallbackAndCreateAccount(
+            prepared,
+            callbackUrl,
+            email.email,
+            accountName,
+            {requireChatgptAccountId: appConfig.requireChatgptAccountId},
+          );
+          task.sub2apiAccount = created.accountName;
+          email.sub2apiAccount = created.accountName;
+          jsonCredentials = {
+            ...(created.credentials || {}),
+            group_ids: prepared.groupIds,
+            proxy_id: prepared.proxyId,
+          };
+          jsonSource = "gpt-k12-oauth";
+          appendLog(task, "ok", `Sub2API 账号已创建: ${created.accountName}`);
+          if (!accessToken) {
+            accessToken = extractAccessTokenFromCredentials(created.credentials || {});
+            if (!accessToken) {
+              throw new Error("Sub2API OAuth 已完成，但 exchange-code 返回中缺少 access_token");
+            }
+            recordAccessToken(task, email, accessToken);
+            await appendTokenOut(accessToken);
+          }
+        } catch (error) {
+          if (!isAddPhoneFlowError(error)) throw error;
+          appendLog(task, "warn", "Sub2API OA 授权触发 add-phone，尝试使用 K12 Web AT 创建 noRT 账号");
+          if (!accessToken) {
+            accessToken = await loginChatGptWebAndGetAccessToken(client, task, email.email);
+            recordAccessToken(task, email, accessToken);
+            await appendTokenOut(accessToken);
+          }
+          accessToken = await ensureK12AccessTokenForNoRt(client, task, accessToken);
+          recordAccessToken(task, email, accessToken);
+          await appendTokenOut(accessToken);
+          const accountName = await createSub2ApiNoRtAccountFromAccessToken(task, email, accessToken);
+          task.sub2apiAccount = accountName;
+          email.sub2apiAccount = accountName;
+          jsonSource = "gpt-k12-add-phone-fallback";
+        }
+      }
+    }
+
+    if (!task.runSub2Api && task.runWorkspaceJoin) {
+      const baseAccessToken = accessToken;
+      const workspaceIds = targetK12WorkspaceIds(task);
+      if (workspaceIds.length) {
+        baseAccessTokenForWorkspaceRestore = baseAccessToken;
+        workspaceSessionRestoreRequired = true;
+        appendLog(task, "info", "JSON-only workspace token 模式: chatgpt session exchange, 禁用 auth callback workspace 切换");
+        appendLog(task, "info", "JSON-only 安全策略: 批内连续 exchange，结束仅恢复个人/free 一次，禁止 logout");
+        appendLog(task, "info", `JSON-only 批处理模式：连续导出 ${workspaceIds.length} 个 workspace AT，统一恢复后再写 JSON`);
+        const collected: {workspaceId: string; accessToken: string}[] = [];
+        for (let workspaceIndex = 0; workspaceIndex < workspaceIds.length; workspaceIndex += 1) {
+          assertNotCanceled(task);
+          const workspaceId = workspaceIds[workspaceIndex];
+          appendLog(task, "info", `开始导出 workspace ${workspaceIndex + 1}/${workspaceIds.length}: ${workspaceId}`);
+          const workspaceToken = await runK12WorkspaceJoinAndExchangeForWorkspace(client, task, email, baseAccessToken, workspaceId);
+          collected.push({workspaceId, accessToken: workspaceToken});
+          appendLog(task, "ok", `workspace AT 已暂存，等待批量结束后统一恢复再写入: ${workspaceId.slice(0, 8)}...`);
+        }
+        await restoreChatGptCurrentAccountToLoginBase(client, task, email, baseAccessToken, "JSON-only 批量 exchange 完成后唯一恢复");
+        appendLog(task, "info", `JSON-only 批处理模式：已按要求跳过写出前自动测活 ${collected.length} 个 workspace AT`);
+        for (const item of collected) {
+          assertNotCanceled(task);
+          recordAccessToken(task, email, item.accessToken);
+          await appendTokenOut(item.accessToken);
+          await exportJsonOnlyWorkspaceToken(task, email, item.accessToken, item.workspaceId);
+          accessToken = item.accessToken;
+        }
+        jsonOnlyBatchExported = true;
+      }
+    } else if (task.runWorkspaceJoin && !useNoRtMode) {
+      accessToken = await runK12WorkspaceJoin(client, task, email, accessToken);
+    }
+    if (accessToken && !useNoRtMode && !jsonOnlyBatchExported) {
+      await tryWriteAccountJsonFile(task, email, accessToken, {
+        credentials: jsonCredentials,
+        accountName: task.sub2apiAccount || email.sub2apiAccount,
+        source: jsonSource,
+      });
+    }
+
+    if (workspaceSessionRestoreRequired && client && baseAccessTokenForWorkspaceRestore) {
+      await restoreChatGptCurrentAccountToLoginBase(client, task, email, baseAccessTokenForWorkspaceRestore, "任务成功前最终确认");
+    }
+
+    markTaskSuccess(task, email);
+    appendLog(task, "ok", "任务完成");
+  } catch (error) {
+    const message = normalizeFlowError(error);
+    if (scheduleOpenAiTransientRetry(task, email, message)) {
+      // Keep the task queued for the scheduler-level cooldown retry.
+    } else if (isOpenAiAccountBannedMessage(message)) {
+      task.status = "failed";
+      task.error = message;
+      markEmailBanned(email, message, task);
+    } else {
+      task.status = task.cancelRequested ? "canceled" : "failed";
+      task.error = message;
+      email.status = task.status === "canceled" ? "free" : "failed";
+      email.lastError = message;
+      appendLog(task, task.status === "canceled" ? "warn" : "error", message);
+    }
+  } finally {
+    if (workspaceSessionRestoreRequired && client && baseAccessTokenForWorkspaceRestore) {
+      try {
+        await restoreChatGptCurrentAccountToLoginBase(client, task, email, baseAccessTokenForWorkspaceRestore, "任务结束兜底");
+      } catch (error) {
+        appendLog(task, "warn", `任务结束恢复个人/free 失败: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    cancelManualEmailOtp(task.id, "任务已结束，手动验证码等待关闭");
+    if ((task.status as TaskStatus) === "queued") {
+      task.startedAt = undefined;
+      task.finishedAt = undefined;
+    } else {
+      task.finishedAt = nowIso();
+    }
+    task.updatedAt = nowIso();
+    email.updatedAt = nowIso();
+    activeWorkers = Math.max(0, activeWorkers - 1);
+    await Promise.all([persistTasks(), persistEmails()]);
+    await enqueueNextSmsBowerFissionTask(email, task).catch((error) => {
+      appendLog(task, "warn", `SMSBower Gmail 裂变子任务创建失败: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    await finalizeSmsBowerMailIfDone(email).catch((error) => {
+      appendLog(task, "warn", `SMSBower 邮箱释放失败: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    scheduleTasks();
+  }
+}
+
+async function runAtRepairTask(task: K12Task): Promise<void> {
+  const email = emails.find((item) => item.id === task.emailId);
+  if (!email) {
+    task.status = "failed";
+    task.error = "邮箱记录不存在";
+    task.finishedAt = nowIso();
+    await persistTasks();
+    return;
+  }
+  if (email.status === "banned") {
+    task.status = "failed";
+    task.error = "邮箱已标记封号，跳过 AT 修复";
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    appendLog(task, "error", task.error);
+    await persistTasks();
+    return;
+  }
+
+  task.status = "running";
+  task.runAfter = undefined;
+  task.finishedAt = undefined;
+  task.startedAt = nowIso();
+  task.updatedAt = nowIso();
+  email.status = "running";
+  email.lastTaskId = task.id;
+  clearTaskErrorState(task, email);
+  await Promise.all([persistTasks(), persistEmails()]);
+
+  try {
+    process.env.OPENAI_FETCH_TIMEOUT_MS = String(appConfig.openaiFetchTimeoutMs);
+
+    const {origin, token: adminToken} = await loginSub2ApiAdmin();
+    const names = expectedSub2ApiAccountNames(email, task.sub2apiGroupName || appConfig.sub2apiGroupName);
+    appendLog(task, "info", `按名称查找 Sub2API 账号: ${names.join(" / ")}`);
+    const account = await findSub2ApiAccountByName(origin, adminToken, names);
+    if (!account) {
+      appendLog(task, "warn", `Sub2API 未找到账号，改为重新获取 K12 AT 后新增账号: ${names.join(" / ")}`);
+      const client = await createOpenAIClientForEmail(task, email);
+      let newAccessToken = await loginChatGptWebAndGetAccessToken(client, task, email.email);
+      newAccessToken = await ensureK12AccessTokenForNoRt(client, task, newAccessToken);
+      recordAccessToken(task, email, newAccessToken);
+      await appendTokenOut(newAccessToken);
+      const createdName = await createSub2ApiNoRtAccountFromAccessToken(task, email, newAccessToken);
+      task.sub2apiAccount = createdName;
+      email.sub2apiAccount = createdName;
+      await tryWriteAccountJsonFile(task, email, newAccessToken, {accountName: createdName, source: "gpt-k12-at-repair-create"});
+      markTaskSuccess(task, email);
+      appendLog(task, "ok", `Sub2API 未有旧账号，已新增账号: ${createdName}`);
+      return;
+    }
+
+    const accountId = sub2ApiAccountId(account);
+    const accountName = sub2ApiAccountName(account);
+    if (!accountId) throw new Error(`Sub2API 账号缺少 id: ${accountName || "(unknown)"}`);
+    task.sub2apiAccount = accountName;
+    email.sub2apiAccount = accountName;
+    appendLog(task, "info", `已找到 Sub2API 账号: ${accountName}#${accountId}`);
+
+    const credentials = sub2ApiAccountCredentials(account);
+    const oldAccessToken = extractAccessTokenFromCredentials(credentials);
+    if (oldAccessToken) {
+      const local = await testOpenAiAccessToken(oldAccessToken);
+      appendLog(task, local.ok ? "ok" : "warn", `当前 AT 在线检验: ${local.message}`);
+      if (local.banned) {
+        markEmailBanned(email, "GPT 账号已被 OpenAI 停用/封禁，停止 AT 修复", task);
+        task.status = "failed";
+        return;
+      }
+      if (local.ok) {
+        recordAccessToken(task, email, oldAccessToken);
+        await tryWriteAccountJsonFile(task, email, oldAccessToken, {
+          credentials,
+          accountName,
+          source: "gpt-k12-at-repair-existing",
+        });
+        markTaskSuccess(task, email);
+        appendLog(task, "ok", "当前 AT 仍可用，无需更新 Sub2API");
+        return;
+      }
+    } else {
+      appendLog(task, "warn", "Sub2API 账号缺少 credentials.access_token，准备重新获取");
+    }
+
+    const sub2apiTest = await testSub2ApiAccountLiveness(origin, adminToken, accountId);
+    appendLog(task, sub2apiTest.ok ? "ok" : "warn", `Sub2API 账号测活: ${sub2apiTest.message}`);
+    if (sub2apiTest.ok && oldAccessToken) {
+      recordAccessToken(task, email, oldAccessToken);
+      await tryWriteAccountJsonFile(task, email, oldAccessToken, {
+        credentials,
+        accountName,
+        source: "gpt-k12-at-repair-sub2api-ok",
+      });
+      markTaskSuccess(task, email);
+      appendLog(task, "ok", "Sub2API 测活通过，无需更新");
+      return;
+    }
+
+    appendLog(task, "warn", "AT 不可用，开始重新登录获取新 K12 AT");
+    const client = await createOpenAIClientForEmail(task, email);
+    let newAccessToken = await loginChatGptWebAndGetAccessToken(client, task, email.email);
+    newAccessToken = await ensureK12AccessTokenForNoRt(client, task, newAccessToken);
+    recordAccessToken(task, email, newAccessToken);
+    await appendTokenOut(newAccessToken);
+
+    await updateSub2ApiAccountAccessToken(origin, adminToken, account, email, newAccessToken);
+    await tryWriteAccountJsonFile(task, email, newAccessToken, {
+      credentials,
+      accountName,
+      source: "gpt-k12-at-repair-updated",
+    });
+    appendLog(task, "ok", `Sub2API 账号 AT 已更新: ${accountName}#${accountId}`);
+    markTaskSuccess(task, email);
+  } catch (error) {
+    const message = normalizeFlowError(error);
+    if (scheduleOpenAiTransientRetry(task, email, message)) {
+      // Keep the task queued for the scheduler-level cooldown retry.
+    } else if (isOpenAiAccountBannedMessage(message)) {
+      task.status = "failed";
+      task.error = message;
+      markEmailBanned(email, message, task);
+    } else {
+      task.status = task.cancelRequested ? "canceled" : "failed";
+      task.error = message;
+      email.status = task.status === "canceled" ? "free" : "failed";
+      email.lastError = message;
+      appendLog(task, task.status === "canceled" ? "warn" : "error", message);
+    }
+  } finally {
+    cancelManualEmailOtp(task.id, "任务已结束，手动验证码等待关闭");
+    if ((task.status as TaskStatus) === "queued") {
+      task.startedAt = undefined;
+      task.finishedAt = undefined;
+    } else {
+      task.finishedAt = nowIso();
+    }
+    task.updatedAt = nowIso();
+    email.updatedAt = nowIso();
+    activeWorkers = Math.max(0, activeWorkers - 1);
+    await Promise.all([persistTasks(), persistEmails()]);
+    scheduleTasks();
+  }
+}
+
+function nextOpenAIProxySlot(limit: number): number {
+  const used = new Set<number>();
+  for (const task of tasks) {
+    if (task.status !== "running") continue;
+    const slot = task.openaiProxySlot;
+    if (Number.isInteger(slot) && slot !== undefined && slot >= 0 && slot < limit) {
+      used.add(slot);
+    }
+  }
+  for (let slot = 0; slot < limit; slot += 1) {
+    if (!used.has(slot)) return slot;
+  }
+  return Math.max(0, Math.min(limit - 1, activeWorkers));
+}
+
+function assignOpenAIProxyForTask(task: K12Task, slot: number): void {
+  const proxyUrl = openAIProxyUrlForSlot(slot);
+  task.openaiProxySlot = slot;
+  task.openaiProxyUrl = proxyUrl;
+  appendLog(task, "info", `使用 OpenAI 代理 ${slot + 1}: ${maskProxyUrl(proxyUrl)}`);
+}
+
+function scheduleTasks(): void {
+  scheduleTaskSchedulerWake();
+  const limit = Math.max(1, Math.min(MAX_OPENAI_PROXY_URLS, appConfig.taskConcurrency));
+  let changedQueuedTasks = false;
+  let nextWakeMs: number | undefined;
+  const noteWake = (value?: number) => {
+    if (!value || !Number.isFinite(value)) return;
+    nextWakeMs = nextWakeMs === undefined ? value : Math.min(nextWakeMs, value);
+  };
+  for (const task of tasks) {
+    if (task.status !== "queued") continue;
+    const email = emails.find((item) => item.id === task.emailId);
+    if (email?.status !== "banned") continue;
+    task.status = "failed";
+    task.error = email.lastError || "邮箱已标记封号，队列任务跳过";
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    appendLog(task, "error", task.error);
+    changedQueuedTasks = true;
+  }
+  const nowMs = Date.now();
+  for (const task of tasks) {
+    if (task.status !== "queued" || !task.workspaceBatchId || !task.workspaceBatchIndex) continue;
+    const priorFailed = tasks.some((item) => (
+      item.workspaceBatchId === task.workspaceBatchId
+      && (item.workspaceBatchIndex ?? 0) < (task.workspaceBatchIndex ?? 0)
+      && (item.status === "failed" || item.status === "canceled")
+    ));
+    if (!priorFailed) continue;
+    task.status = "failed";
+    task.error = "同批次前序 workspace 未成功，跳过当前 workspace";
+    task.finishedAt = nowIso();
+    task.updatedAt = nowIso();
+    appendLog(task, "error", task.error);
+    changedQueuedTasks = true;
+  }
+  if (changedQueuedTasks) void persistTasks();
+  while (activeWorkers < limit) {
+    const activeRoots = new Set(
+      tasks
+        .filter((item) => item.status === "running")
+        .map((item) => rootMailboxIdentityByEmailId(item.emailId)),
+    );
+    let task: K12Task | undefined;
+    for (const item of tasks) {
+      if (item.status !== "queued" || item.cancelRequested) continue;
+      const root = rootMailboxIdentityByEmailId(item.emailId);
+      if (activeRoots.has(root)) continue;
+      if (emails.find((email) => email.id === item.emailId)?.status === "banned") continue;
+      const blockedUntil = queuedTaskBlockedUntilMs(item, Date.now());
+      if (blockedUntil) {
+        noteWake(blockedUntil);
+        continue;
+      }
+      task = item;
+      break;
+    }
+    if (!task) break;
+    activeRoots.add(rootMailboxIdentityByEmailId(task.emailId));
+    assignOpenAIProxyForTask(task, nextOpenAIProxySlot(limit));
+    activeWorkers += 1;
+    void (task.kind === "at-repair" ? runAtRepairTask(task) : runTask(task));
+  }
+  scheduleTaskSchedulerWake(nextWakeMs);
+}
+
+function enqueueK12Task(
+  email: EmailRecord,
+  options: {
+    route: K12Route;
+    workspaceIds: string[];
+    workspaceBatchId?: string;
+    workspaceBatchIndex?: number;
+    workspaceBatchTotal?: number;
+    runWorkspaceJoin: boolean;
+    runSub2Api: boolean;
+    sub2apiNoRtMode: boolean;
+    sub2apiGroupName: string;
+    fissionRemainingAfterThis?: number;
+  },
+): K12Task {
+  const task: K12Task = {
+    id: `k12_${Date.now()}_${randomUUID().slice(0, 8)}`,
+    kind: "k12",
+    emailId: email.id,
+    email: email.email,
+    status: "queued",
+    route: options.route,
+    workspaceIds: options.workspaceIds,
+    workspaceBatchId: options.workspaceBatchId,
+    workspaceBatchIndex: options.workspaceBatchIndex,
+    workspaceBatchTotal: options.workspaceBatchTotal,
+    runWorkspaceJoin: options.runWorkspaceJoin,
+    runSub2Api: options.runSub2Api,
+    sub2apiNoRtMode: options.sub2apiNoRtMode,
+    sub2apiGroupName: options.sub2apiGroupName,
+    smsBowerFissionRemainingAfterThis: options.fissionRemainingAfterThis,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+    workspaceResults: [],
+    logs: [],
+  };
+  tasks.push(task);
+  email.status = "running";
+  email.lastTaskId = task.id;
+  return task;
+}
+
+async function createTasks(body: Record<string, unknown>): Promise<{created: K12Task[]; skippedRunning: number; missing: number}> {
+  const requestedEmailIds = Array.isArray(body.emailIds)
+    ? body.emailIds.map((item) => String(item)).filter(Boolean)
+    : [];
+  const requested = new Set(requestedEmailIds);
+  const existingIds = new Set(emails.map((item) => item.id));
+  const missing = requestedEmailIds.filter((id) => !existingIds.has(id)).length;
+  const dynamicGmailMode = !requestedEmailIds.length && appConfig.smsBowerMailEnabled;
+  let selectedEmails = requestedEmailIds.length
+    ? emails.filter((item) => requested.has(item.id))
+    : emails.filter((item) => item.status === "free");
+  const defaultLimit = dynamicGmailMode ? 1 : selectedEmails.length || 1;
+  const limit = asNumber(body.count, defaultLimit, 1, 500);
+  if (dynamicGmailMode) {
+    selectedEmails = appConfig.gmailMailProvider === "emailnator"
+      ? await createEmailnatorMailRecords(limit)
+      : await createSmsBowerMailRecords(limit);
+  }
+  const workspaceCandidates = uniqueStringList(parseStringList(body.workspaceIds).length ? parseStringList(body.workspaceIds) : appConfig.workspaceIds);
+  const route = body.route === "accept" ? "accept" : appConfig.route;
+  const runSub2Api = asBoolean(body.runSub2Api, appConfig.runSub2Api);
+  const sub2apiNoRtMode = runSub2Api && asBoolean(body.sub2apiNoRtMode, appConfig.sub2apiNoRtMode);
+  const runWorkspaceJoin = sub2apiNoRtMode ? true : asBoolean(body.runWorkspaceJoin, appConfig.runWorkspaceJoin);
+  const sub2apiGroupName = asString(body.sub2apiGroupName, appConfig.sub2apiGroupName) || "k12";
+  const created: K12Task[] = [];
+  let skippedRunning = 0;
+
+  for (const email of selectedEmails.slice(0, limit)) {
+    if (email.status === "running" || email.status === "banned" || hasActiveTask(email.id)) {
+      skippedRunning += 1;
+      continue;
+    }
+    const task = enqueueK12Task(email, {
+      route,
+      workspaceIds: workspaceCandidates,
+      workspaceBatchTotal: workspaceCandidates.length || 1,
+      runWorkspaceJoin,
+      runSub2Api,
+      sub2apiNoRtMode,
+      sub2apiGroupName,
+      fissionRemainingAfterThis: email.smsBowerFissionChildrenRemaining,
+    });
+    appendLog(
+      task,
+      "info",
+      workspaceCandidates.length > 1
+        ? `已排队: ${email.email}，批量处理 ${workspaceCandidates.length} 个 workspace`
+        : `已排队: ${email.email}${workspaceCandidates[0] ? `，workspace=${workspaceCandidates[0]}` : ""}`,
+    );
+    created.push(task);
+  }
+  void Promise.all([persistTasks(), persistEmails()]);
+  scheduleTasks();
+  return {created, skippedRunning, missing};
+}
+
+function createAtRepairTasks(body: Record<string, unknown>): {created: K12Task[]; skippedRunning: number; missing: number; skippedNoAccount: number} {
+  const requestedEmailIds = Array.isArray(body.emailIds)
+    ? body.emailIds.map((item) => String(item)).filter(Boolean)
+    : [];
+  const requested = new Set(requestedEmailIds);
+  const existingIds = new Set(emails.map((item) => item.id));
+  const missing = requestedEmailIds.filter((id) => !existingIds.has(id)).length;
+  const selectedEmails = emails.filter((item) => requested.has(item.id));
+  const sub2apiGroupName = asString(body.sub2apiGroupName, appConfig.sub2apiGroupName) || "k12";
+  const created: K12Task[] = [];
+  let skippedRunning = 0;
+  let skippedNoAccount = 0;
+
+  for (const email of selectedEmails) {
+    if (email.status === "running" || email.status === "banned" || hasActiveTask(email.id)) {
+      skippedRunning += 1;
+      continue;
+    }
+    const task: K12Task = {
+      id: `at_repair_${Date.now()}_${randomUUID().slice(0, 8)}`,
+      kind: "at-repair",
+      emailId: email.id,
+      email: email.email,
+      status: "queued",
+      route: appConfig.route,
+      workspaceIds: appConfig.workspaceIds,
+      runWorkspaceJoin: false,
+      runSub2Api: false,
+      sub2apiGroupName,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+      workspaceResults: [],
+      logs: [],
+    };
+    appendLog(task, "info", `AT 修复已排队: ${email.email}`);
+    tasks.push(task);
+    email.status = "running";
+    email.lastTaskId = task.id;
+    email.lastError = "";
+    created.push(task);
+  }
+
+  void Promise.all([persistTasks(), persistEmails()]);
+  scheduleTasks();
+  return {created, skippedRunning, missing, skippedNoAccount};
+}
+
+function retryTask(source: K12Task): K12Task {
+  if (!["failed", "canceled"].includes(source.status)) {
+    throw new Error("只能重试失败或已取消的任务");
+  }
+  const email = emails.find((item) => item.id === source.emailId);
+  if (!email) throw new Error("邮箱记录不存在");
+  if (email.status === "running") throw new Error("该邮箱当前正在运行，不能重复重试");
+  if (email.status === "banned") throw new Error("该邮箱已标记封号，不能重试");
+
+  const sourceWorkspaceIds = targetK12WorkspaceIds(source);
+  const retryWorkspaceIds = retryWorkspaceIdsForTask(source, email);
+  const retryWorkspaceSet = new Set(retryWorkspaceIds.map((item) => item.trim().toLowerCase()));
+  const recoveredWorkspaceResults = source.workspaceResults.filter((item) => retryWorkspaceSet.has(item.workspaceId.trim().toLowerCase()) && item.ok);
+  const task: K12Task = {
+    id: `k12_${Date.now()}_${randomUUID().slice(0, 8)}`,
+    kind: source.kind || "k12",
+    emailId: source.emailId,
+    email: source.email,
+    status: "queued",
+    route: source.route,
+    workspaceIds: retryWorkspaceIds,
+    workspaceBatchIndex: source.workspaceBatchIndex,
+    workspaceBatchTotal: source.workspaceBatchTotal || (sourceWorkspaceIds.length > 1 ? sourceWorkspaceIds.length : undefined),
+    runWorkspaceJoin: source.runWorkspaceJoin,
+    runSub2Api: source.runSub2Api,
+    sub2apiNoRtMode: source.sub2apiNoRtMode === true,
+    sub2apiGroupName: source.sub2apiGroupName || appConfig.sub2apiGroupName || "k12",
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+    workspaceResults: recoveredWorkspaceResults,
+    logs: [],
+  };
+  appendLog(
+    task,
+    "info",
+    source.sub2apiNoRtMode === true && source.runSub2Api && sourceWorkspaceIds.length > 1
+      ? `重试任务，来源: ${source.id}；noRT 模式将重新 session exchange、upsert 并覆盖 JSON，处理 ${retryWorkspaceIds.length}/${sourceWorkspaceIds.length}: ${retryWorkspaceIds.join(", ")}`
+      : sourceWorkspaceIds.length > 1
+      ? `重试任务，来源: ${source.id}；自动跳过已有 JSON 的 workspace，剩余 ${retryWorkspaceIds.length}/${sourceWorkspaceIds.length}: ${retryWorkspaceIds.join(", ")}`
+      : `重试任务，来源: ${source.id}`,
+  );
+  tasks.push(task);
+  email.status = "running";
+  email.lastTaskId = task.id;
+  email.lastError = "";
+  void Promise.all([persistTasks(), persistEmails()]);
+  scheduleTasks();
+  return task;
+}
+
+function clearFailedTasks(): {removed: number} {
+  const failedTasks = tasks.filter((task) => task.status === "failed");
+  if (!failedTasks.length) return {removed: 0};
+  const removedIds = new Set(failedTasks.map((task) => task.id));
+  tasks = tasks.filter((task) => !removedIds.has(task.id));
+  for (const email of emails) {
+    if (email.lastTaskId && removedIds.has(email.lastTaskId)) {
+      delete email.lastTaskId;
+      email.updatedAt = nowIso();
+    }
+  }
+  return {removed: removedIds.size};
+}
+
+export function publicTask(task: K12Task): Record<string, unknown> {
+  const safeTask: Partial<K12Task> = {...task};
+  delete safeTask.accessToken;
+  return {
+    ...safeTask,
+    logs: task.logs.slice(-240),
+  };
+}
+
+function summary(): Record<string, unknown> {
+  const countByStatus = (items: Array<{status: string}>, status: string) => items.filter((item) => item.status === status).length;
+  return {
+    capabilities: {
+      automationEnabled,
+      sentinelEnabled,
+      canRunAutomation: automationEnabled && sentinelEnabled,
+      webUiEnabled,
+    },
+    emails: {
+      total: emails.length,
+      free: countByStatus(emails, "free"),
+      running: countByStatus(emails, "running"),
+      success: countByStatus(emails, "success"),
+      failed: countByStatus(emails, "failed"),
+      banned: countByStatus(emails, "banned"),
+    },
+    tasks: {
+      total: tasks.length,
+      queued: countByStatus(tasks, "queued"),
+      running: countByStatus(tasks, "running"),
+      success: countByStatus(tasks, "success"),
+      failed: countByStatus(tasks, "failed"),
+      canceled: countByStatus(tasks, "canceled"),
+    },
+    config: publicConfig(),
+  };
+}
+
+function reconcileEmailStatusesFromTasks(): boolean {
+  let changed = false;
+  for (const email of emails) {
+    if (email.status === "banned") continue;
+    const related = tasks
+      .filter((task) => task.emailId === email.id)
+      .sort((a, b) => String(b.finishedAt || b.updatedAt || b.createdAt).localeCompare(String(a.finishedAt || a.updatedAt || a.createdAt)));
+    const latestActive = related.find((task) => task.status === "queued" || task.status === "running");
+    if (latestActive) {
+      if (email.status !== "running") {
+        email.status = "running";
+        changed = true;
+      }
+      if (email.lastTaskId !== latestActive.id) {
+        email.lastTaskId = latestActive.id;
+        changed = true;
+      }
+      continue;
+    }
+
+    const latestSuccess = related.find((task) => task.status === "success");
+    if (latestSuccess) {
+      if (email.status !== "success") {
+        email.status = "success";
+        changed = true;
+      }
+      if (email.lastTaskId !== latestSuccess.id) {
+        email.lastTaskId = latestSuccess.id;
+        changed = true;
+      }
+      if (!email.sub2apiAccount && latestSuccess.sub2apiAccount) {
+        email.sub2apiAccount = latestSuccess.sub2apiAccount;
+        changed = true;
+      }
+      if (email.lastError) {
+        email.lastError = "";
+        changed = true;
+      }
+      continue;
+    }
+
+    const latestFailed = related.find((task) => task.status === "failed");
+    if (latestFailed) {
+      if (email.status !== "failed" && !email.sub2apiAccount) {
+        email.status = "failed";
+        changed = true;
+      }
+      if (email.lastTaskId !== latestFailed.id) {
+        email.lastTaskId = latestFailed.id;
+        changed = true;
+      }
+      const nextError = latestFailed.error || email.lastError || "";
+      if (email.lastError !== nextError) {
+        email.lastError = nextError;
+        changed = true;
+      }
+      continue;
+    }
+
+    if (email.status === "running") {
+      email.status = "free";
+      delete email.lastTaskId;
+      email.lastError = "";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+async function reconcileAndPersistEmailStatuses(): Promise<boolean> {
+  const changed = reconcileEmailStatusesFromTasks();
+  if (changed) await persistEmails();
+  return changed;
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buffer.length;
+    if (total > 50 * 1024 * 1024) throw new Error("request body too large");
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readBody(req);
+  if (!raw.trim()) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function sendJson(res: ServerResponse, status: number, data: unknown): void {
+  const body = `${JSON.stringify(data, null, 2)}\n`;
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+function sendJsonDownload(res: ServerResponse, data: unknown, filename: string): void {
+  const safeFilename = filename.replace(/[^\w.-]+/g, "_");
+  const body = `${JSON.stringify(data, null, 2)}\n`;
+  res.writeHead(200, {
+    "content-type": "application/json; charset=utf-8",
+    "content-disposition": `attachment; filename="${safeFilename}"`,
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+function sendText(res: ServerResponse, status: number, body: string, contentType: string): void {
+  res.writeHead(status, {"content-type": contentType});
+  res.end(body);
+}
+
+function sendBuffer(res: ServerResponse, status: number, body: Buffer, contentType: string): void {
+  res.writeHead(status, {"content-type": contentType});
+  res.end(body);
+}
+
+async function serveStatic(url: URL, res: ServerResponse): Promise<boolean> {
+  const distDir = path.join(rootDir, "dist");
+  const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+  const filePath = path.normalize(path.join(distDir, pathname));
+  if (!filePath.startsWith(distDir) || !existsSync(filePath)) return false;
+  const info = await stat(filePath);
+  if (!info.isFile()) return false;
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = ({
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml; charset=utf-8",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+  } as Record<string, string>)[ext] || "application/octet-stream";
+  sendBuffer(res, 200, await readFile(filePath), contentType);
+  return true;
+}
+
+async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  const method = req.method || "GET";
+  const pathname = url.pathname;
+
+  if (automationMutationBlocked(method, pathname) && !(automationEnabled && sentinelEnabled)) {
+    sendJson(res, 403, {
+      error: "K12 automation is disabled. Set K12_AUTOMATION_ENABLED=true and K12_SENTINEL_ENABLED=true after compliance review.",
+      capabilities: {automationEnabled, sentinelEnabled, canRunAutomation: false},
+    });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/health") {
+    await reconcileAndPersistEmailStatuses();
+    sendJson(res, 200, {ok: true, rootDir, dataDir, summary: summary()});
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/summary") {
+    await reconcileAndPersistEmailStatuses();
+    sendJson(res, 200, {...summary(), sub2apiRefill: sub2ApiRefillStatus()});
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/smsbower/account") {
+    sendJson(res, 200, await getSmsBowerAccountSnapshot());
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/sub2api/refill/status") {
+    sendJson(res, 200, sub2ApiRefillStatus());
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/sub2api/refill/history") {
+    const limit = asNumber(url.searchParams.get("limit"), 100, 1, 200);
+    sendJson(res, 200, {items: sub2apiRefillHistory.slice(0, limit), count: sub2apiRefillHistory.length});
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/sub2api/refill/start") {
+    try {
+      const result = await runSub2ApiRefill("manual");
+      sendJson(res, 200, {result, status: sub2ApiRefillStatus(), summary: summary()});
+    } catch (error) {
+      sendJson(res, 409, {error: error instanceof Error ? error.message : String(error), status: sub2ApiRefillStatus()});
+    }
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/emails/reconcile") {
+    const changed = await reconcileAndPersistEmailStatuses();
+    sendJson(res, 200, {changed, summary: summary()});
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/data/export") {
+    sendJsonDownload(res, await buildDataExport(), `gpt-k12-data-${new Date().toISOString().slice(0, 10)}.json`);
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/data/import") {
+    try {
+      const body = await readJsonBody(req);
+      const result = await importDataBundle(body);
+      sendJson(res, 200, {...result, summary: summary()});
+    } catch (error) {
+      sendJson(res, 409, {error: error instanceof Error ? error.message : String(error)});
+    }
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/config") {
+    sendJson(res, 200, {config: publicConfig()});
+    return;
+  }
+
+  if ((method === "PATCH" || method === "POST") && pathname === "/api/config") {
+    const body = await readJsonBody(req);
+    const nextRaw: Partial<AppConfig> & Record<string, unknown> = {
+      ...appConfig,
+      ...body,
+      defaultPassword: asString(body.defaultPassword) || appConfig.defaultPassword,
+      sub2apiPassword: asString(body.sub2apiPassword) || appConfig.sub2apiPassword,
+      smsBowerApiKey: asString(body.smsBowerApiKey) || appConfig.smsBowerApiKey,
+    };
+    if (body.openaiProxyUrls === undefined && body.defaultProxyUrl !== undefined) {
+      nextRaw.openaiProxyUrls = [asString(body.defaultProxyUrl)];
+    }
+    const merged = normalizeConfig(nextRaw);
+    await saveConfig(merged);
+    sendJson(res, 200, {config: publicConfig()});
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/emails") {
+    await reconcileAndPersistEmailStatuses();
+    sendJson(res, 200, {items: emails.map(publicEmail), count: emails.length});
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/emails/import") {
+    const body = await readJsonBody(req);
+    if (asString(body.mailApiBaseUrl)) {
+      await saveConfig(normalizeConfig({...appConfig, mailApiBaseUrl: asString(body.mailApiBaseUrl)}));
+    }
+    const otpMode: EmailOtpMode = body.otpMode === "manual" ? "manual" : "auto";
+    const result = await importEmails(String(body.text || ""), appConfig, {otpMode});
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/emails/delete") {
+    const body = await readJsonBody(req);
+    let ids = Array.isArray(body.ids) ? body.ids.map((item) => String(item)).filter(Boolean) : [];
+    const status = asString(body.status);
+    if (status) {
+      const allowed = new Set(["free", "failed", "success", "banned"]);
+      if (!allowed.has(status)) {
+        sendJson(res, 400, {error: "status 只能是 free、failed、success 或 banned"});
+        return;
+      }
+      ids = emails.filter((item) => item.status === status).map((item) => item.id);
+    }
+    const result = removeEmails(ids);
+    await persistEmails();
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/emails/split") {
+    const body = await readJsonBody(req);
+    const ids = Array.isArray(body.ids) ? body.ids.map((item) => String(item)).filter(Boolean) : [];
+    const count = asNumber(body.count, 4, 1, 50);
+    if (!ids.length) {
+      sendJson(res, 400, {error: "请选择至少一个母邮箱"});
+      return;
+    }
+    const result = splitEmails(ids, count);
+    await persistEmails();
+    sendJson(res, 200, {...result, total: emails.length});
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/emails/check-at") {
+    const body = await readJsonBody(req);
+    try {
+      const result = await checkSub2ApiAccessTokens(body);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, 500, {error: error instanceof Error ? error.message : String(error)});
+    }
+    return;
+  }
+
+  if (method === "DELETE" && pathname.startsWith("/api/emails/")) {
+    const id = decodeURIComponent(pathname.split("/").pop() || "");
+    const result = removeEmails([id]);
+    await persistEmails();
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/tasks") {
+    if (await hydrateTaskAccessTokensFromTokenOut()) await persistTasks();
+    sendJson(res, 200, {items: tasks.map(publicTask).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))), count: tasks.length});
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/tasks") {
+    const body = await readJsonBody(req);
+    if (body.concurrency !== undefined) {
+      await saveConfig(normalizeConfig({...appConfig, taskConcurrency: asNumber(body.concurrency, appConfig.taskConcurrency, 1, 10)}));
+    }
+    const result = await createTasks(body);
+    sendJson(res, 201, {
+      tasks: result.created.map(publicTask),
+      skippedRunning: result.skippedRunning,
+      missing: result.missing,
+      smsBowerMailEnabled: appConfig.smsBowerMailEnabled,
+      gmailMailProvider: appConfig.gmailMailProvider,
+    });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/tasks/repair-at") {
+    const body = await readJsonBody(req);
+    const result = createAtRepairTasks(body);
+    sendJson(res, 201, {
+      tasks: result.created.map(publicTask),
+      skippedRunning: result.skippedRunning,
+      missing: result.missing,
+      skippedNoAccount: result.skippedNoAccount,
+    });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/tasks/check-at") {
+    const body = await readJsonBody(req);
+    try {
+      const result = await checkTaskAccessTokens(body);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendJson(res, 500, {error: error instanceof Error ? error.message : String(error)});
+    }
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/tasks/clear-failed") {
+    const result = clearFailedTasks();
+    await Promise.all([persistTasks(), persistEmails()]);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(cancel|retry|check-at|otp|credential))?$/);
+  if (taskMatch) {
+    const task = tasks.find((item) => item.id === decodeURIComponent(taskMatch[1]));
+    if (!task) {
+      sendJson(res, 404, {error: "task not found"});
+      return;
+    }
+    if (method === "POST" && taskMatch[2] === "cancel") {
+      task.cancelRequested = true;
+      cancelManualEmailOtp(task.id, "任务已取消，手动验证码等待结束");
+      task.waitingOtp = false;
+      task.waitingOtpLabel = undefined;
+      task.waitingOtpEmail = undefined;
+      task.waitingOtpSince = undefined;
+      if (task.status === "queued") {
+        task.status = "canceled";
+        task.finishedAt = nowIso();
+        appendLog(task, "warn", "任务已取消");
+      } else {
+        appendLog(task, "warn", "已请求取消，正在快速停止当前任务");
+      }
+      await persistTasks();
+      sendJson(res, 200, {task: publicTask(task)});
+      return;
+    }
+    if (method === "POST" && taskMatch[2] === "otp") {
+      try {
+        const body = await readJsonBody(req);
+        const result = submitManualEmailOtp(task.id, asString(body.code));
+        sendJson(res, 200, {task: publicTask(task), ...result});
+      } catch (error) {
+        sendJson(res, 409, {error: error instanceof Error ? error.message : String(error)});
+      }
+      return;
+    }
+    if (method === "POST" && taskMatch[2] === "retry") {
+      try {
+        const created = retryTask(task);
+        sendJson(res, 201, {task: publicTask(created)});
+      } catch (error) {
+        sendJson(res, 409, {error: error instanceof Error ? error.message : String(error)});
+      }
+      return;
+    }
+    if (method === "POST" && taskMatch[2] === "check-at") {
+      try {
+        const result = await checkTaskAccessToken(task);
+        sendJson(res, 200, result);
+      } catch (error) {
+        sendJson(res, 409, {error: error instanceof Error ? error.message : String(error)});
+      }
+      return;
+    }
+    if (method === "GET" && taskMatch[2] === "credential") {
+      if (!task.accessToken) {
+        sendJson(res, 404, {error: "task credential not available"});
+        return;
+      }
+      const token = summarizeToken(task.accessToken);
+      sendJson(res, 200, {
+        credential: {
+          access_token: task.accessToken,
+          account_id: token.accountId,
+          email: token.email || task.email,
+          expired: token.expiresAt,
+          type: "codex",
+        },
+      });
+      return;
+    }
+    if (method === "DELETE" && !taskMatch[2]) {
+      if (!["failed", "canceled"].includes(task.status)) {
+        sendJson(res, 409, {error: "只能删除失败或已取消的任务"});
+        return;
+      }
+      tasks = tasks.filter((item) => item.id !== task.id);
+      const email = emails.find((item) => item.id === task.emailId);
+      if (email?.lastTaskId === task.id) {
+        delete email.lastTaskId;
+        email.updatedAt = nowIso();
+      }
+      await Promise.all([persistTasks(), persistEmails()]);
+      sendJson(res, 200, {removed: 1});
+      return;
+    }
+    if (method === "GET" && !taskMatch[2]) {
+      sendJson(res, 200, {task: publicTask(task)});
+      return;
+    }
+  }
+
+  sendJson(res, 404, {error: "not found"});
+}
+
+export async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  try {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    if (req.method === "GET" && url.pathname === "/healthz") {
+      sendJson(res, 200, {ok: true});
+      return;
+    }
+    if (url.pathname.startsWith("/api/")) {
+      if (!isInternalRequest(req)) {
+        sendJson(res, 401, {error: "invalid internal token"});
+        return;
+      }
+      await handleApi(req, res, url);
+      return;
+    }
+    if (webUiEnabled && await serveStatic(url, res)) return;
+    sendJson(res, 404, {error: "not found"});
+  } catch (error) {
+    sendJson(res, 500, {error: error instanceof Error ? error.message : String(error)});
+  }
+}
+
+export async function boot(): Promise<void> {
+  if (!asString(process.env.K12_INTERNAL_TOKEN)) {
+    throw new Error("K12_INTERNAL_TOKEN is required");
+  }
+  await mkdir(dataDir, {recursive: true});
+  appConfig = await loadConfig();
+  await saveConfig(appConfig);
+  if (sentinelEnabled) await ensureSentinelSdk();
+  emails = await readJson<EmailRecord[]>(emailsFile, []);
+  tasks = await readJson<K12Task[]>(tasksFile, []);
+  sub2apiRefillHistory = (await readJson<Sub2ApiRefillHistoryEntry[]>(sub2apiRefillHistoryFile, []))
+    .filter((item) => item && typeof item === "object" && asString(item.id) && asString(item.checkedAt))
+    .slice(0, 200);
+  for (const task of tasks) {
+    if (task.status === "queued") {
+      task.startedAt = undefined;
+      task.finishedAt = undefined;
+      task.waitingOtp = false;
+      task.waitingOtpLabel = undefined;
+      task.waitingOtpEmail = undefined;
+      task.waitingOtpSince = undefined;
+      task.updatedAt = nowIso();
+      appendLog(
+        task,
+        "info",
+        task.runAfter
+          ? `服务重启，保留冷却队列任务，计划启动时间: ${formatLocalDateTime(task.runAfter)}`
+          : "服务重启，保留队列任务",
+      );
+      continue;
+    }
+    if (task.status === "running") {
+      task.status = "failed";
+      task.error = "server restarted before task finished";
+      task.finishedAt = nowIso();
+      task.waitingOtp = false;
+      task.waitingOtpLabel = undefined;
+      task.waitingOtpEmail = undefined;
+      task.waitingOtpSince = undefined;
+      appendLog(task, "warn", "服务重启，未完成任务已标记失败");
+    }
+  }
+  await hydrateTaskAccessTokensFromTokenOut();
+  await persistTasks();
+  await reconcileAndPersistEmailStatuses();
+
+  const listenHost = process.env.HOST || "127.0.0.1";
+  createServer((req, res) => {
+    void handler(req, res);
+  }).listen(appConfig.port, listenHost, () => {
+    console.log(`K12 internal worker listening: http://${listenHost}:${appConfig.port}/`);
+    scheduleTasks();
+  });
+}
+
+if (process.env.NODE_ENV !== "test") void boot();

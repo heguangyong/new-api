@@ -1,0 +1,27 @@
+{
+  "name": "new-api-k12-worker",
+  "version": "0.1.0-integrated",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch server/index.ts",
+    "build": "tsc --noEmit",
+    "test": "cross-env NODE_ENV=test node --import tsx --test server/*.test.ts",
+    "start": "tsx server/index.ts"
+  },
+  "dependencies": {
+    "chromium-bidi": "^15.0.0",
+    "fetch-cookie": "^3.1.0",
+    "imapflow": "^1.3.3",
+    "playwright-core": "^1.59.1",
+    "socks": "^2.8.7",
+    "tough-cookie": "^5.1.1",
+    "tsx": "^4.20.5",
+    "undici": "^7.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "cross-env": "^10.1.0",
+    "typescript": "^5.9.2"
+  }
+}

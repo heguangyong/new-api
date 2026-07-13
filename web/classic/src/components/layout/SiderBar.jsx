@@ -33,6 +33,7 @@ import { Nav, Divider, Button } from '@douyinfe/semi-ui';
 const routerMap = {
   home: '/',
   channel: '/console/channel',
+  k12: '/console/k12-automation',
   token: '/console/token',
   redemption: '/console/redemption',
   topup: '/console/topup',
@@ -154,6 +155,12 @@ const SiderBar = ({ onNavigate = () => {} }) => {
         className: isAdmin() ? '' : 'tableHiddle',
       },
       {
+        text: 'K12 Automation',
+        itemKey: 'k12',
+        to: '/k12-automation',
+        className: isAdmin() ? '' : 'tableHiddle',
+      },
+      {
         text: t('订阅管理'),
         itemKey: 'subscription',
         to: '/subscription',
@@ -193,6 +200,7 @@ const SiderBar = ({ onNavigate = () => {} }) => {
 
     // 根据配置过滤项目
     const filteredItems = items.filter((item) => {
+      if (item.itemKey === 'k12') return isAdmin();
       const configVisible = isModuleVisible('admin', item.itemKey);
       return configVisible;
     });

@@ -1,0 +1,15 @@
+{
+  "api_version": "sce.errorbook.registry/v0.1",
+  "generated_at": "2026-07-13T13:43:01.301Z",
+  "source": {
+    "project": "new-api",
+    "scope": "project-shared",
+    "statuses": [
+      "verified",
+      "promoted"
+    ],
+    "min_quality": 75
+  },
+  "total_entries": 0,
+  "entries": []
+}

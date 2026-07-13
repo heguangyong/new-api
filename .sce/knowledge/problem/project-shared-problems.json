@@ -1,0 +1,16 @@
+{
+  "api_version": "sce.project-problem-projection/v0.1",
+  "generated_at": "2026-07-13T13:43:01.332Z",
+  "source": {
+    "project": "new-api",
+    "scope": "non_completed",
+    "stale_days": 14
+  },
+  "summary": {
+    "total_entries": 0,
+    "active_entries": 0,
+    "stale_entries": 0,
+    "completed_entries": 0
+  },
+  "entries": []
+}
