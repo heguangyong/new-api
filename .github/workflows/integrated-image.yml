@@ -29,18 +29,44 @@ jobs:
           docker run -d --name k12-worker-smoke \
             -e K12_INTERNAL_TOKEN=ci-k12-worker-token-20260714 \
             -p 127.0.0.1:8796:8796 \
+            --health-interval 1s \
+            --health-timeout 5s \
+            --health-retries 30 \
             new-api-k12-worker:ci
 
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8796/healthz >/dev/null; then
+          ready=false
+          for _ in $(seq 1 60); do
+            container_state="$(docker inspect --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' k12-worker-smoke)"
+            if [ "$container_state" = "running/healthy" ]; then
+              ready=true
               break
+            fi
+            if [[ "$container_state" == exited/* || "$container_state" == dead/* || "$container_state" == running/unhealthy ]]; then
+              echo "Worker failed during startup: $container_state" >&2
+              docker logs k12-worker-smoke
+              exit 1
             fi
             sleep 1
           done
 
-          curl -fsS http://127.0.0.1:8796/healthz | grep -q '"ok":true'
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8796/api/summary)" = "401"
-          test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-k12-worker-token-20260714' http://127.0.0.1:8796/api/summary)" = "200"
+          if [ "$ready" != "true" ]; then
+            echo "Worker did not become healthy before the timeout" >&2
+            docker inspect k12-worker-smoke
+            docker logs k12-worker-smoke
+            exit 1
+          fi
+
+          curl_args=(--retry 5 --retry-delay 1 --retry-all-errors --retry-connrefused)
+          health_body="$(curl "${curl_args[@]}" -fsS http://127.0.0.1:8796/healthz)"
+          unauthorized_status="$(curl "${curl_args[@]}" -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8796/api/summary)"
+          authenticated_status="$(curl "${curl_args[@]}" -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer ci-k12-worker-token-20260714' http://127.0.0.1:8796/api/summary)"
+
+          printf 'health body: %s\n' "$health_body"
+          printf 'unauthorized status: %s\n' "$unauthorized_status"
+          printf 'authenticated status: %s\n' "$authenticated_status"
+          printf '%s' "$health_body" | grep -q '"ok":true'
+          test "$unauthorized_status" = "401"
+          test "$authenticated_status" = "200"
 
       - name: Collect worker logs
         if: always()
