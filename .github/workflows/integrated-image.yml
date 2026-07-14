@@ -64,7 +64,7 @@ jobs:
           printf 'health body: %s\n' "$health_body"
           printf 'unauthorized status: %s\n' "$unauthorized_status"
           printf 'authenticated status: %s\n' "$authenticated_status"
-          printf '%s' "$health_body" | grep -q '"ok":true'
+          printf '%s' "$health_body" | node -e "let body=''; process.stdin.on('data', chunk => body += chunk).on('end', () => { if (JSON.parse(body).ok !== true) process.exit(1) })"
           test "$unauthorized_status" = "401"
           test "$authenticated_status" = "200"
 
