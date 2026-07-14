@@ -221,19 +221,39 @@ interface Sub2ApiRefillHistoryEntry extends Partial<Sub2ApiRefillResult> {
   error?: string;
 }
 
+type ReadinessStatus = "pass" | "warn" | "block";
+type ReadinessDomain = "deployment" | "config";
+
+interface ReadinessCheck {
+  id: string;
+  status: ReadinessStatus;
+  domain: ReadinessDomain;
+  message: string;
+}
+
+interface K12Readiness {
+  ready: boolean;
+  configurationReady: boolean;
+  executionEnabled: boolean;
+  checks: ReadinessCheck[];
+  blockers: string[];
+  warnings: string[];
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, "..");
-const dataDir = path.join(rootDir, "data");
+const dataDir = path.resolve(process.env.K12_DATA_DIR || path.join(rootDir, "data"));
 const configFile = path.join(dataDir, "config.json");
 const emailsFile = path.join(dataDir, "emails.json");
 const tasksFile = path.join(dataDir, "tasks.json");
 const sub2apiRefillHistoryFile = path.join(dataDir, "sub2api-refill-history.json");
-const compatConfigFile = path.join(rootDir, "config.json");
-const defaultJsonOutDir = path.join(rootDir, "json");
+const compatConfigFile = path.resolve(process.env.K12_COMPAT_CONFIG_FILE || path.join(rootDir, "config.json"));
+const defaultJsonOutDir = path.resolve(process.env.K12_JSON_OUT_DIR || path.join(rootDir, "json"));
 
 const DEFAULT_REFERENCE_BUNDLE = rootDir;
-const DEFAULT_WORKSPACE_ID = "631e1603-06cf-4f0b-b79b-d09fbfcfe98d";
+const LEGACY_DEFAULT_WORKSPACE_ID = "631e1603-06cf-4f0b-b79b-d09fbfcfe98d";
+const LEGACY_DEFAULT_PASSWORD = "ChangeMe123!";
 const CHATGPT_BASE_URL = "https://chatgpt.com";
 const AUTH_BASE_URL = "https://auth.openai.com";
 const AUTH_EMAIL_OTP_SEND_URL = `${AUTH_BASE_URL}/api/accounts/email-otp/send`;
@@ -264,7 +284,7 @@ const OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS = [
 const OPENAI_RATE_LIMIT_AUTO_RETRY_MAX = OPENAI_RATE_LIMIT_AUTO_RETRY_DELAYS_MS.length;
 const SENTINEL_SDK_URL = "https://sentinel.openai.com/sentinel/20260219f9f6/sdk.js";
 const SENTINEL_SDK_PATCH_HOOK = "t.init=we,t.sessionObserverToken=async function(t){";
-const sentinelSdkFile = path.join(rootDir, "sdk.js");
+const sentinelSdkFile = path.resolve(process.env.K12_SENTINEL_SDK_FILE || path.join(rootDir, "sdk.js"));
 const WORKSPACE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WORKSPACE_ID_PATTERN_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ig;
 const MAX_INVALID_AUTH_WORKSPACE_IDS = 50;
@@ -589,18 +609,18 @@ async function defaultConfig(): Promise<AppConfig> {
   return {
     port: asNumber(process.env.PORT, 8796, 1, 65535),
     referenceBundlePath,
-    defaultPassword: asString(ref.defaultPassword, "ChangeMe123!"),
+    defaultPassword: asString(ref.defaultPassword),
     defaultProxyUrl: asString(ref.defaultProxyUrl, ""),
     openaiProxyUrls: normalizeOpenAIProxyUrls(ref.openaiProxyUrls, ref.defaultProxyUrl),
     openaiFetchTimeoutMs: 45000,
     mailApiBaseUrl: asString(ref.mailApiBaseUrl, ""),
-    workspaceIds: [DEFAULT_WORKSPACE_ID],
+    workspaceIds: [],
     route: "request",
     joinIntervalMs: 1500,
     joinMaxRetries: 2,
     taskConcurrency: 1,
     runWorkspaceJoin: true,
-    runSub2Api: true,
+    runSub2Api: false,
     sub2apiNoRtMode: false,
     sub2apiUrl: asString(ref.sub2apiUrl, ""),
     sub2apiEmail: asString(ref.sub2apiEmail, ""),
@@ -640,15 +660,13 @@ async function loadConfig(): Promise<AppConfig> {
 }
 
 function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
-  const workspaceIds = parseStringList(raw.workspaceIds).length
-    ? parseStringList(raw.workspaceIds)
-    : [DEFAULT_WORKSPACE_ID];
+  const workspaceIds = uniqueStringList(parseStringList(raw.workspaceIds));
   const route = raw.route === "accept" ? "accept" : "request";
   const openaiProxyUrls = normalizeOpenAIProxyUrls(raw.openaiProxyUrls, raw.defaultProxyUrl);
   return {
     port: asNumber(raw.port, 8796, 1, 65535),
     referenceBundlePath: DEFAULT_REFERENCE_BUNDLE,
-    defaultPassword: String(raw.defaultPassword || "ChangeMe123!"),
+    defaultPassword: String(raw.defaultPassword || ""),
     defaultProxyUrl: openaiProxyUrls[0] || "",
     openaiProxyUrls,
     openaiFetchTimeoutMs: asNumber(raw.openaiFetchTimeoutMs, 45000, 5000, 300000),
@@ -659,7 +677,7 @@ function normalizeConfig(raw: Partial<AppConfig>): AppConfig {
     joinMaxRetries: asNumber(raw.joinMaxRetries, 2, 0, 10),
     taskConcurrency: asNumber(raw.taskConcurrency, 1, 1, 10),
     runWorkspaceJoin: asBoolean(raw.runWorkspaceJoin, true),
-    runSub2Api: asBoolean(raw.runSub2Api, true),
+    runSub2Api: asBoolean(raw.runSub2Api, false),
     sub2apiNoRtMode: asBoolean(raw.sub2apiNoRtMode, false),
     sub2apiUrl: asString(raw.sub2apiUrl),
     sub2apiEmail: asString(raw.sub2apiEmail),
@@ -6941,6 +6959,90 @@ export function publicTask(task: K12Task): Record<string, unknown> {
   };
 }
 
+export function buildReadiness(config = appConfig, emailRecords = emails): K12Readiness {
+  const checks: ReadinessCheck[] = [];
+  const add = (id: string, status: ReadinessStatus, domain: ReadinessDomain, message: string) => {
+    checks.push({id, status, domain, message});
+  };
+
+  add(
+    "deployment_automation",
+    automationEnabled ? "pass" : "block",
+    "deployment",
+    automationEnabled ? "Automation execution is enabled." : "Automation execution is disabled by deployment policy.",
+  );
+  add(
+    "deployment_sentinel",
+    sentinelEnabled ? "pass" : "block",
+    "deployment",
+    sentinelEnabled ? "Sentinel is enabled." : "Sentinel is disabled by deployment policy.",
+  );
+
+  const password = config.defaultPassword.trim();
+  const passwordReady = Boolean(password && password.toLowerCase() !== LEGACY_DEFAULT_PASSWORD.toLowerCase());
+  add(
+    "default_password",
+    passwordReady ? "pass" : "block",
+    "config",
+    passwordReady ? "A non-default account password is configured." : "Configure a non-default account password.",
+  );
+
+  const workspaceIds = uniqueStringList(config.workspaceIds).filter((item) => WORKSPACE_ID_PATTERN.test(item));
+  const hasLegacyWorkspace = workspaceIds.some((item) => item.toLowerCase() === LEGACY_DEFAULT_WORKSPACE_ID.toLowerCase());
+  const workspaceReady = !config.runWorkspaceJoin || (workspaceIds.length > 0 && !hasLegacyWorkspace);
+  add(
+    "workspace",
+    workspaceReady ? (config.runWorkspaceJoin ? "pass" : "warn") : "block",
+    "config",
+    workspaceReady
+      ? config.runWorkspaceJoin
+        ? "Explicit Workspace targets are configured."
+        : "Workspace join is disabled."
+      : "Configure an explicit Workspace target and remove the legacy built-in value.",
+  );
+
+  const dynamicEmailReady = config.smsBowerMailEnabled
+    && (config.gmailMailProvider === "emailnator" || Boolean(config.smsBowerApiKey));
+  const availableEmails = emailRecords.filter((email) => email.status !== "running" && email.status !== "banned").length;
+  const emailSourceReady = dynamicEmailReady || availableEmails > 0;
+  add(
+    "email_source",
+    emailSourceReady ? "pass" : "block",
+    "config",
+    emailSourceReady ? "An email source is available." : "Import an email or configure a ready dynamic email provider.",
+  );
+
+  const sub2apiReady = !config.runSub2Api
+    || Boolean(config.sub2apiUrl && config.sub2apiEmail && config.sub2apiPassword);
+  add(
+    "sub2api",
+    sub2apiReady ? "pass" : "block",
+    "config",
+    sub2apiReady
+      ? config.runSub2Api ? "Sub2API delivery is configured." : "New API credential handoff mode is selected."
+      : "Complete the Sub2API URL, email, and password or disable Sub2API delivery.",
+  );
+
+  const proxyReady = config.openaiProxyUrls.some((item) => Boolean(item.trim()));
+  add(
+    "openai_proxy",
+    proxyReady ? "pass" : "warn",
+    "config",
+    proxyReady ? "An OpenAI proxy route is configured." : "No OpenAI proxy is configured; direct connectivity must be verified separately.",
+  );
+
+  const executionEnabled = automationEnabled && sentinelEnabled;
+  const configurationReady = !checks.some((check) => check.domain === "config" && check.status === "block");
+  return {
+    ready: executionEnabled && configurationReady,
+    configurationReady,
+    executionEnabled,
+    checks,
+    blockers: checks.filter((check) => check.status === "block").map((check) => check.id),
+    warnings: checks.filter((check) => check.status === "warn").map((check) => check.id),
+  };
+}
+
 function summary(): Record<string, unknown> {
   const countByStatus = (items: Array<{status: string}>, status: string) => items.filter((item) => item.status === status).length;
   return {
@@ -7124,12 +7226,19 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   const method = req.method || "GET";
   const pathname = url.pathname;
 
-  if (automationMutationBlocked(method, pathname) && !(automationEnabled && sentinelEnabled)) {
-    sendJson(res, 403, {
-      error: "K12 automation is disabled. Set K12_AUTOMATION_ENABLED=true and K12_SENTINEL_ENABLED=true after compliance review.",
-      capabilities: {automationEnabled, sentinelEnabled, canRunAutomation: false},
-    });
-    return;
+  if (automationMutationBlocked(method, pathname)) {
+    const readiness = buildReadiness();
+    if (!readiness.executionEnabled) {
+      sendJson(res, 403, {
+        error: "K12 automation is disabled. Set K12_AUTOMATION_ENABLED=true and K12_SENTINEL_ENABLED=true after compliance review.",
+        readiness,
+      });
+      return;
+    }
+    if (!readiness.configurationReady) {
+      sendJson(res, 409, {error: "K12 configuration is not ready.", readiness});
+      return;
+    }
   }
 
   if (method === "GET" && pathname === "/api/health") {
@@ -7141,6 +7250,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
   if (method === "GET" && pathname === "/api/summary") {
     await reconcileAndPersistEmailStatuses();
     sendJson(res, 200, {...summary(), sub2apiRefill: sub2ApiRefillStatus()});
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/readiness") {
+    sendJson(res, 200, buildReadiness());
     return;
   }
 
@@ -7451,10 +7565,7 @@ export async function handler(req: IncomingMessage, res: ServerResponse): Promis
   }
 }
 
-export async function boot(): Promise<void> {
-  if (!asString(process.env.K12_INTERNAL_TOKEN)) {
-    throw new Error("K12_INTERNAL_TOKEN is required");
-  }
+export async function initializeState(): Promise<void> {
   await mkdir(dataDir, {recursive: true});
   appConfig = await loadConfig();
   await saveConfig(appConfig);
@@ -7496,6 +7607,13 @@ export async function boot(): Promise<void> {
   await hydrateTaskAccessTokensFromTokenOut();
   await persistTasks();
   await reconcileAndPersistEmailStatuses();
+}
+
+export async function boot(): Promise<void> {
+  if (!asString(process.env.K12_INTERNAL_TOKEN)) {
+    throw new Error("K12_INTERNAL_TOKEN is required");
+  }
+  await initializeState();
 
   const listenHost = process.env.HOST || "127.0.0.1";
   createServer((req, res) => {

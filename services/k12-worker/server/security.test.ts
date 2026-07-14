@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import {mkdtemp, rm} from "node:fs/promises";
 import {createServer} from "node:http";
+import os from "node:os";
+import path from "node:path";
 import {after, before, test} from "node:test";
 
+const testRoot = await mkdtemp(path.join(os.tmpdir(), "new-api-k12-security-"));
 process.env.K12_INTERNAL_TOKEN = "worker-test-token";
+process.env.K12_DATA_DIR = path.join(testRoot, "data");
+process.env.K12_COMPAT_CONFIG_FILE = path.join(testRoot, "compat-config.json");
+process.env.K12_JSON_OUT_DIR = path.join(testRoot, "json");
 
-const {automationMutationBlocked, boot, handler, publicTask, secureTokenEqual} = await import("./index.js");
+const {automationMutationBlocked, boot, handler, initializeState, publicTask, secureTokenEqual} = await import("./index.js");
 
 let baseUrl = "";
 const server = createServer((request, response) => {
@@ -12,6 +19,7 @@ const server = createServer((request, response) => {
 });
 
 before(async () => {
+  await initializeState();
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", () => resolve());
   });
@@ -24,6 +32,7 @@ after(async () => {
   await new Promise<void>((resolve, reject) => {
     server.close((error) => error ? reject(error) : resolve());
   });
+  await rm(testRoot, {recursive: true, force: true});
 });
 
 test("uses constant-time token digest comparison", () => {

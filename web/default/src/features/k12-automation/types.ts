@@ -24,6 +24,22 @@ export type K12Capabilities = {
   webUiEnabled: boolean
 }
 
+export type K12ReadinessCheck = {
+  id: string
+  status: 'pass' | 'warn' | 'block'
+  domain: 'deployment' | 'config'
+  message: string
+}
+
+export type K12Readiness = {
+  ready: boolean
+  configurationReady: boolean
+  executionEnabled: boolean
+  checks: K12ReadinessCheck[]
+  blockers: string[]
+  warnings: string[]
+}
+
 export type K12StatusCount = {
   total: number
   free?: number

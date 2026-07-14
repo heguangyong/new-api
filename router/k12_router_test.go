@@ -11,6 +11,7 @@ import (
 )
 
 func TestK12RoutesUseScopedPermissions(t *testing.T) {
+	assertK12RoutePermission(t, http.MethodGet, "/readiness", authz.K12Read)
 	assertK12RoutePermission(t, http.MethodGet, "/tasks", authz.K12Read)
 	assertK12RoutePermission(t, http.MethodPost, "/tasks", authz.K12Operate)
 	assertK12RoutePermission(t, http.MethodPost, "/emails/import", authz.K12Write)

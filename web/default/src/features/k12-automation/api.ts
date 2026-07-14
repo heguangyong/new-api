@@ -22,6 +22,7 @@ import type {
   K12Config,
   K12Email,
   K12List,
+  K12Readiness,
   K12RefillStatus,
   K12Summary,
   K12Task,
@@ -31,6 +32,14 @@ const actionConfig = { skipBusinessError: true, skipErrorHandler: true }
 
 export async function getK12Summary(): Promise<K12Summary> {
   const response = await api.get('/api/k12/summary', {
+    ...actionConfig,
+    disableDuplicate: true,
+  })
+  return response.data
+}
+
+export async function getK12Readiness(): Promise<K12Readiness> {
+  const response = await api.get('/api/k12/readiness', {
     ...actionConfig,
     disableDuplicate: true,
   })

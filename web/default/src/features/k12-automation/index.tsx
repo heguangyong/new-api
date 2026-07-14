@@ -67,6 +67,7 @@ import {
   getK12Config,
   getK12Emails,
   getK12RefillStatus,
+  getK12Readiness,
   getK12Summary,
   getK12Tasks,
   importK12Data,
@@ -77,7 +78,13 @@ import {
   submitK12Otp,
   updateK12Config,
 } from './api'
-import type { K12Config, K12Email, K12Summary, K12Task } from './types'
+import type {
+  K12Config,
+  K12Email,
+  K12Readiness,
+  K12Summary,
+  K12Task,
+} from './types'
 
 type ConfigDraft = {
   workspaceIds: string
@@ -140,7 +147,13 @@ function Metric({ label, value }: { label: string; value?: number }) {
   )
 }
 
-function OverviewPanel({ summary }: { summary?: K12Summary }) {
+function OverviewPanel({
+  summary,
+  readiness,
+}: {
+  summary?: K12Summary
+  readiness?: K12Readiness
+}) {
   const { t } = useTranslation()
   const capabilities = summary?.capabilities
   return (
@@ -157,6 +170,54 @@ function OverviewPanel({ summary }: { summary?: K12Summary }) {
             )}
           </AlertDescription>
         </Alert>
+      )}
+
+      {readiness && (
+        <section>
+          <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
+            <h3 className='text-sm font-semibold'>{t('Readiness')}</h3>
+            <div className='flex items-center gap-2'>
+              <Badge
+                variant={
+                  readiness.configurationReady ? 'secondary' : 'destructive'
+                }
+              >
+                {readiness.configurationReady
+                  ? t('Configuration ready')
+                  : t('Configuration blocked')}
+              </Badge>
+              <Badge
+                variant={readiness.executionEnabled ? 'default' : 'outline'}
+              >
+                {readiness.executionEnabled
+                  ? t('Execution enabled')
+                  : t('Execution disabled')}
+              </Badge>
+            </div>
+          </div>
+          <div className='divide-y rounded-lg border'>
+            {readiness.checks.map((check) => (
+              <div
+                key={check.id}
+                className='grid min-h-10 grid-cols-[7rem_1fr] items-center gap-3 px-3 py-2 text-sm'
+              >
+                <Badge
+                  variant={
+                    check.status === 'block'
+                      ? 'destructive'
+                      : check.status === 'pass'
+                        ? 'secondary'
+                        : 'outline'
+                  }
+                  className='justify-center'
+                >
+                  {t(check.status)}
+                </Badge>
+                <span className='break-words'>{t(check.message)}</span>
+              </div>
+            ))}
+          </div>
+        </section>
       )}
 
       <section>
@@ -1027,6 +1088,12 @@ export function K12Automation() {
     queryFn: getK12Config,
     retry: false,
   })
+  const readinessQuery = useQuery({
+    queryKey: ['k12', 'readiness'],
+    queryFn: getK12Readiness,
+    refetchInterval: 5000,
+    retry: false,
+  })
   const refillQuery = useQuery({
     queryKey: ['k12', 'refill'],
     queryFn: getK12RefillStatus,
@@ -1074,14 +1141,21 @@ export function K12Automation() {
     })
 
   const summary = summaryQuery.data
-  const online = summaryQuery.isSuccess
-  const canRunAutomation = summary?.capabilities?.canRunAutomation === true
+  const online =
+    summaryQuery.isSuccess &&
+    readinessQuery.isSuccess &&
+    !summaryQuery.error &&
+    !readinessQuery.error
+  const canRunAutomation = online && readinessQuery.data?.ready === true
   const workerError = useMemo(
     () =>
-      summaryQuery.error
-        ? errorMessage(summaryQuery.error, t('Worker unavailable'))
+      summaryQuery.error || readinessQuery.error
+        ? errorMessage(
+            summaryQuery.error || readinessQuery.error,
+            t('Worker unavailable')
+          )
         : '',
-    [summaryQuery.error, t]
+    [readinessQuery.error, summaryQuery.error, t]
   )
 
   return (
@@ -1163,7 +1237,10 @@ export function K12Automation() {
             </TabsList>
             <div className='min-h-0 flex-1 overflow-auto pt-3'>
               <TabsContent value='overview'>
-                <OverviewPanel summary={summary} />
+                <OverviewPanel
+                  summary={summary}
+                  readiness={readinessQuery.data}
+                />
                 <div className='mt-4 flex justify-end'>
                   <Button
                     variant='outline'

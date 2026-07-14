@@ -97,6 +97,7 @@ export default function K12Automation() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [summary, setSummary] = useState(null);
+  const [readiness, setReadiness] = useState(null);
   const [emails, setEmails] = useState([]);
   const [tasks, setTasks] = useState([]);
   const [config, setConfig] = useState(null);
@@ -110,16 +111,19 @@ export default function K12Automation() {
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const [summaryRes, emailsRes, tasksRes, configRes] = await Promise.all([
-          API.get('/api/k12/summary', requestConfig),
-          API.get('/api/k12/emails', requestConfig),
-          API.get('/api/k12/tasks', {
-            ...requestConfig,
-            disableDuplicate: true,
-          }),
-          API.get('/api/k12/config', requestConfig),
-        ]);
+        const [summaryRes, readinessRes, emailsRes, tasksRes, configRes] =
+          await Promise.all([
+            API.get('/api/k12/summary', requestConfig),
+            API.get('/api/k12/readiness', requestConfig),
+            API.get('/api/k12/emails', requestConfig),
+            API.get('/api/k12/tasks', {
+              ...requestConfig,
+              disableDuplicate: true,
+            }),
+            API.get('/api/k12/config', requestConfig),
+          ]);
         setSummary(summaryRes.data);
+        setReadiness(readinessRes.data);
         setEmails(emailsRes.data.items || []);
         setTasks(tasksRes.data.items || []);
         setConfig(configRes.data.config);
@@ -140,6 +144,7 @@ export default function K12Automation() {
         );
         setError('');
       } catch (requestError) {
+        setReadiness(null);
         setError(messageFromError(requestError, t('K12 Worker 不可用')));
       } finally {
         if (!silent) setLoading(false);
@@ -167,7 +172,7 @@ export default function K12Automation() {
     }
   };
 
-  const canRunAutomation = summary?.capabilities?.canRunAutomation === true;
+  const canRunAutomation = !error && readiness?.ready === true;
 
   const emailColumns = [
     { title: t('邮箱'), dataIndex: 'email' },
@@ -377,9 +382,14 @@ export default function K12Automation() {
             {error ? t('离线') : t('在线')}
           </Tag>
           {!error && (
-            <Tag color={canRunAutomation ? 'blue' : 'grey'}>
-              {canRunAutomation ? t('运行中') : t('只读')}
-            </Tag>
+            <>
+              <Tag color={readiness?.configurationReady ? 'green' : 'red'}>
+                {readiness?.configurationReady ? t('配置就绪') : t('配置阻断')}
+              </Tag>
+              <Tag color={canRunAutomation ? 'blue' : 'grey'}>
+                {canRunAutomation ? t('运行中') : t('只读')}
+              </Tag>
+            </>
           )}
         </div>
         <div className='flex items-center gap-2'>
@@ -440,6 +450,29 @@ export default function K12Automation() {
           )}
           <Tabs type='line'>
             <Tabs.TabPane tab={t('概览')} itemKey='overview'>
+              {readiness && (
+                <div className='mb-3 divide-y rounded-lg border'>
+                  {(readiness.checks || []).map((check) => (
+                    <div
+                      key={check.id}
+                      className='grid min-h-10 grid-cols-[6rem_1fr] items-center gap-3 px-3 py-2'
+                    >
+                      <Tag
+                        color={
+                          check.status === 'pass'
+                            ? 'green'
+                            : check.status === 'block'
+                              ? 'red'
+                              : 'amber'
+                        }
+                      >
+                        {check.status}
+                      </Tag>
+                      <Text>{check.message}</Text>
+                    </div>
+                  ))}
+                </div>
+              )}
               <MetricGrid
                 title={t('邮箱池')}
                 data={summary?.emails}

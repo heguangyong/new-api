@@ -25,6 +25,7 @@ func registerK12Routes(apiRouter *gin.RouterGroup) {
 
 var k12PermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/status", permission: authz.K12Read, handler: controller.ProxyK12Worker},
+	{method: http.MethodGet, path: "/readiness", permission: authz.K12Read, handler: controller.ProxyK12Worker},
 	{method: http.MethodGet, path: "/summary", permission: authz.K12Read, handler: controller.ProxyK12Worker},
 	{method: http.MethodGet, path: "/config", permission: authz.K12Read, handler: controller.ProxyK12Worker},
 	{method: http.MethodPatch, path: "/config", permission: authz.K12SensitiveWrite, handler: controller.ProxyK12Worker},
